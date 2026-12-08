@@ -201,10 +201,10 @@ class PipelineTests(PipelineFixture):
     def test_status_explains_a_mac_without_apple_silicon(self):
         self.engine.encoder_factory = MLXEncoder
         with patch("docufind.missing_dependencies", return_value=[]), \
-                patch("docufind.apple_silicon_available", return_value=(False, "DocuFind needs macOS 13.5 or later on Apple silicon.")):
+                patch("docufind.apple_silicon_available", return_value=(False, "DocuFind needs macOS 14 or later on Apple silicon.")):
             status = self.engine.status()
         self.assertFalse(status["ready"])
-        self.assertIn("macOS 13.5", status["error"])
+        self.assertIn("macOS 14", status["error"])
 
     def test_items_recent_sort_orders_by_mtime_desc(self):
         older = self.write("older.txt", "red older")

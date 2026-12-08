@@ -247,8 +247,8 @@ class AdapterTests(unittest.TestCase):
             agreement["value"] = 0.9
             with self.assertRaisesRegex(ModelError, "differ from the published ones"):
                 MLXEncoder("auto", cache, lambda _: None).load()
-            with patch("docufind.apple_silicon_available", return_value=(False, "DocuFind needs macOS 13.5 or later on Apple silicon.")):
-                with self.assertRaisesRegex(ModelError, "macOS 13.5"):
+            with patch("docufind.apple_silicon_available", return_value=(False, "DocuFind needs macOS 14 or later on Apple silicon.")):
+                with self.assertRaisesRegex(ModelError, "macOS 14"):
                     MLXEncoder("auto", cache, lambda _: None).load()
 
     @unittest.skipUnless(importlib.util.find_spec("numpy"), "NumPy required for omni_mlx preprocessing tests")

@@ -105,7 +105,7 @@ def missing_dependencies() -> list[str]:
 
 
 def apple_silicon_available() -> tuple[bool, str]:
-    """The model runs natively on Apple Silicon GPU through MLX: Apple silicon with macOS 13.5 or later."""
+    """The model runs natively on Apple Silicon GPU through MLX: Apple silicon with macOS 14 or later."""
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         return False, "DocuFind needs a Mac with Apple silicon."
     try:
@@ -113,8 +113,8 @@ def apple_silicon_available() -> tuple[bool, str]:
         version = (parts[0], parts[1] if len(parts) > 1 else 0)
     except (ValueError, IndexError):
         version = (0, 0)
-    if version < (13, 5):
-        return False, "DocuFind needs macOS 13.5 or later on Apple silicon."
+    if version < (14, 0):
+        return False, "DocuFind needs macOS 14 or later on Apple silicon."
     return True, ""
 
 

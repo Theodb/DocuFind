@@ -74,7 +74,7 @@ def main() -> None:
     obj("target", f'isa = PBXNativeTarget; buildConfigurationList = {ident("target-configs")}; buildPhases = ({phases},); buildRules = (); dependencies = (); name = DocuFind; productName = DocuFind; productReference = {ident("product")}; productType = "com.apple.product-type.application"; ')
     obj("project", f'isa = PBXProject; attributes = {{BuildIndependentTargetsInParallel = YES; LastUpgradeCheck = 1600; }}; buildConfigurationList = {ident("project-configs")}; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base,); mainGroup = {ident("main-group")}; productRefGroup = {ident("products-group")}; projectDirPath = ""; projectRoot = ""; targets = ({ident("target")},); ')
 
-    project_settings = "CLANG_ENABLE_MODULES = YES; MACOSX_DEPLOYMENT_TARGET = 15.0; SDKROOT = macosx; "
+    project_settings = "CLANG_ENABLE_MODULES = YES; MACOSX_DEPLOYMENT_TARGET = 14.0; SDKROOT = macosx; "
     target_settings = (
         'ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = NO; '
         'CODE_SIGN_IDENTITY = "-"; CODE_SIGN_STYLE = Manual; '

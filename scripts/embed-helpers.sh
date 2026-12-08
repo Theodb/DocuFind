@@ -30,14 +30,14 @@ CLI_INFO="$WORK/docufind-Info.plist"
 /usr/bin/plutil -insert CFBundleName -string docufind "$CLI_INFO"
 /usr/bin/plutil -insert CFBundleShortVersionString -string "$VERSION" "$CLI_INFO"
 xcrun swiftc -O -swift-version 5 \
-    -target "$ARCHITECTURE-apple-macosx15.0" -sdk "$SDK_PATH" \
+    -target "$ARCHITECTURE-apple-macosx14.0" -sdk "$SDK_PATH" \
     -module-name docufind -module-cache-path "$MODULE_CACHE" \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$CLI_INFO" \
     "$PROJECT_ROOT/Sources/docufind-cli/main.swift" -o "$APP/Contents/Helpers/docufind"
 
 # The text-recognition helper the search worker runs.
 xcrun swiftc -O -swift-version 5 \
-    -target "$ARCHITECTURE-apple-macosx15.0" -sdk "$SDK_PATH" \
+    -target "$ARCHITECTURE-apple-macosx14.0" -sdk "$SDK_PATH" \
     -module-cache-path "$MODULE_CACHE" \
     "$PROJECT_ROOT/Sources/DocuFindOCR/main.swift" -o "$APP/Contents/Helpers/docufind-ocr"
 

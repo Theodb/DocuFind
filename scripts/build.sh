@@ -34,7 +34,7 @@ if [[ "${#SOURCES[@]}" -eq 0 ]]; then
     exit 1
 fi
 xcrun swiftc -parse-as-library -O -swift-version 5 \
-    -target "$ARCHITECTURE-apple-macosx15.0" -sdk "$SDK_PATH" \
+    -target "$ARCHITECTURE-apple-macosx14.0" -sdk "$SDK_PATH" \
     -module-name DocuFind -module-cache-path "$BUILD_ROOT/module-cache" \
     -framework AppKit -framework SwiftUI -framework CoreSpotlight \
     -framework UniformTypeIdentifiers \
