@@ -6,7 +6,7 @@
 <p align="center">Documents, photos and recordings, searched by meaning, right on your Mac.</p>
 
 <p align="center">
-  <a href="https://github.com/Theodb/DocuFind/releases/latest/download/DocuFind-0.1.0.dmg"><img alt="Download for Mac" src="https://img.shields.io/badge/Download_for_Mac-0A84FF?style=for-the-badge&logo=apple&logoColor=white"></a>
+  <a href="https://github.com/Theodb/DocuFind/releases/latest/download/DocuFind-0.2.0.dmg"><img alt="Download for Mac" src="https://img.shields.io/badge/Download_for_Mac-0A84FF?style=for-the-badge&logo=apple&logoColor=white"></a>
 </p>
 <p align="center"><sub>macOS 15 or later · Running on Apple silicon · Free and open source</sub></p>
 <p align="center">
@@ -33,29 +33,37 @@ You remember *what* it was, not *where* you put it. Type "that sunset at the bea
 
 DocuFind runs on [BidirLM-Omni-2.5B-Embedding](https://huggingface.co/BidirLM/BidirLM-Omni-2.5B-Embedding), our own open embedding model from BidirLM at Diabolocom Research × CentraleSupélec. It places text, images and audio in one shared space, so a few words can find a photo or a recording. It was released by [Nicolas Boizard](https://www.linkedin.com/in/nicolas-boizard/), [Théo Deschamps-Berger](https://www.linkedin.com/in/theodb), Hippolyte Gisserot-Boukhlef, Céline Hudelot and Pierre Colombo ([paper](https://arxiv.org/abs/2604.02045)).
 
-| | Score | Among models under 4B parameters |
+| | Score | Among models under 3B parameters |
 |---|---|---|
-| Audio (MAEB) | 45.2 | #1 |
-| Images (MIEB) | 58.1 | #1 with open training data |
-| Text (MTEB) | 63.1 | #2 with open training data |
+| Audio (MAEB) | 52.4 | #1 open data · #2 overall |
+| Images (MIEB) | 56.0 | #1 open data · #4 overall |
+| Text (MTEB) | 63.5 | #2 with open training data |
 
-<sub>Scores average all tasks (MTEB Multilingual v2, MIEB lite, MAEB beta), from the paper's snapshot of 30 March 2026. See the [MTEB leaderboard](https://huggingface.co/spaces/mteb/leaderboard).</sub>
+<sub>Rankings among models under 3B parameters from the [MTEB leaderboard](https://huggingface.co/spaces/mteb/leaderboard) (December 2026): MAEB (30 audio tasks in 159 languages), MIEB lite (51 image-text tasks in 41 languages, averaged by task type), and MTEB Multilingual v2.</sub>
 
-## Runs on the Neural Engine
+## Runs natively on Apple Silicon with MLX
 
-DocuFind runs the whole model, for text, photos and recordings, on your Mac's Neural Engine, Apple's chip for machine learning. For that, BidirLM-Omni was converted to Core ML as part of DocuFind; the converted model is published at [BidirLM-Omni-2.5B-Embedding-CoreML](https://huggingface.co/BidirLM/BidirLM-Omni-2.5B-Embedding-CoreML), so there is no PyTorch to install.
+DocuFind runs the entire BidirLM-Omni model (text, photos and recordings) directly in-process on your Mac's Apple Silicon GPU via **Apple MLX**, with no PyTorch and no Core ML / Neural Engine compilation:
 
-- **About twice as fast on average** as the original model on the Apple GPU: text 2.7×, photos 1.9×, recordings 1.7× on an M4
-- **Never waiting on files**: the next photos and recordings are read while the Neural Engine works, so indexing keeps it busy (iPhone photos index 2.2× faster than reading them one by one)
-- **The same results**: every vector agrees with the original model at 0.997 or better, and searches find the same best match
-- **The GPU stays free** for everything else you do
+- **Zero compilation, instant setup**: weights load straight from `.safetensors` via `mmap` in ~1 second (eliminating the 8–9 minute Core ML Neural Engine build and `anecompilerd` failures). The `uv`-based installer sets up the slim runtime (~8 packages) in a few seconds.
+- **Dynamic shapes & true GPU batching**: search queries run at their exact token length (not padded to 512 tokens), photos group by aspect ratio into batched GPU passes, and recordings batch across 30-second windows.
+- **Instant vector search**: a persistent in-memory `float16` / MLX GPU matrix scores 100,000+ chunks in milliseconds instead of scanning SQLite BLOBs on every query.
+- **Native macOS extraction**: hardware-subsampled `ImageIO` decodes HEIC/JPEG/RAW photos directly at model resolution, `PDFKit` extracts PDFs natively, and concurrent Vision OCR runs across CPU cores in parallel with GPU embedding.
+
+### Publishing the 8-bit MLX checkpoint
+
+DocuFind downloads the compact 8-bit MLX checkpoint ([`BidirLM/BidirLM-Omni-2.5B-Embedding-MLX-8bit`](https://huggingface.co/BidirLM/BidirLM-Omni-2.5B-Embedding-MLX-8bit), ~2.6 GB, 0.997+ cosine agreement with PyTorch) when available and automatically falls back to quantizing `BidirLM/BidirLM-Omni-2.5B-Embedding` locally on first run. To rebuild and publish it:
+
+```sh
+uv run tools/mlx/convert_mlx.py --out ./BidirLM-Omni-2.5B-Embedding-MLX-8bit --bits 8 --upload BidirLM/BidirLM-Omni-2.5B-Embedding-MLX-8bit
+```
 
 ## Get started
 
 You need an Apple silicon Mac with macOS 15 or later.
 
-1. [Download DocuFind](https://github.com/Theodb/DocuFind/releases/latest/download/DocuFind-0.1.0.dmg), open the disk image and drag **DocuFind** into **Applications**. Older versions and release notes are on the [Releases](https://github.com/Theodb/DocuFind/releases) page.
-2. Follow the welcome guide: it installs everything and downloads the model once (about 3.5 GB). Pick your folders, hit **Start Indexing**.
+1. [Download DocuFind](https://github.com/Theodb/DocuFind/releases/latest/download/DocuFind-0.2.0.dmg), open the disk image and drag **DocuFind** into **Applications**. Older versions and release notes are on the [Releases](https://github.com/Theodb/DocuFind/releases) page.
+2. Follow the welcome guide: `uv` installs the slim runtime in seconds and downloads the MLX model once (~2.6 GB, zero compilation). Pick your folders, hit **Start Indexing**.
 
 ## Using it
 
