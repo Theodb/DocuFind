@@ -50,14 +50,6 @@ DocuFind runs the entire BidirLM-Omni model (text, photos and recordings) direct
 - **Instant vector search**: a persistent in-memory `float16` / MLX GPU matrix scores 100,000+ chunks in milliseconds instead of scanning SQLite BLOBs on every query.
 - **Native macOS extraction**: hardware-subsampled `ImageIO` decodes HEIC/JPEG/RAW photos directly at model resolution, `PDFKit` extracts PDFs natively, and concurrent Vision OCR runs across CPU cores in parallel with GPU embedding.
 
-### Publishing the 8-bit MLX checkpoint
-
-DocuFind downloads the compact 8-bit MLX checkpoint ([`BidirLM/BidirLM-Omni-2.5B-Embedding-MLX-8bit`](https://huggingface.co/BidirLM/BidirLM-Omni-2.5B-Embedding-MLX-8bit), ~2.6 GB, 0.997+ cosine agreement with PyTorch) when available and automatically falls back to quantizing `BidirLM/BidirLM-Omni-2.5B-Embedding` locally on first run. To rebuild and publish it:
-
-```sh
-uv run tools/mlx/convert_mlx.py --out ./BidirLM-Omni-2.5B-Embedding-MLX-8bit --bits 8 --upload BidirLM/BidirLM-Omni-2.5B-Embedding-MLX-8bit
-```
-
 ## Get started
 
 You need an Apple silicon Mac with macOS 15 or later.
