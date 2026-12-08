@@ -70,7 +70,7 @@ struct OnboardingView: View {
             Text("Describe a document, a photo or a sound in your own words. DocuFind reads your files on this Mac and nothing leaves it.")
                 .font(.system(size: 14)).foregroundStyle(.secondary)
                 .multilineTextAlignment(.center).lineSpacing(3).frame(maxWidth: 440)
-            Text(setupNeeded ? "Get Started also downloads the search model (about 3.5 GB, once), so it is ready by the time you finish." : "Setup takes about a minute.")
+            Text(setupNeeded ? "Get Started installs the MLX runtime and downloads the search model once (about 2.6 GB), with no compilation wait." : "Setup takes just a few seconds.")
                 .font(.system(size: 12)).foregroundStyle(.tertiary).multilineTextAlignment(.center).frame(maxWidth: 440).padding(.top, 4)
         }
         .frame(maxWidth: .infinity)
@@ -173,18 +173,32 @@ struct OnboardingView: View {
     private var ready: some View {
         VStack(alignment: .leading, spacing: 16) {
             if !setupNeeded {
-                header("Ready to index", detail: "DocuFind will read \(model.roots.count == 1 ? "your folder" : "your \(model.roots.count) folders") and build a private index on this Mac.")
-                HStack(spacing: 14) {
-                    PaintedLogo(size: 56, animating: !reduceMotion && model.indexing)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(model.indexing ? "Indexing started" : "Start when you are ready").font(.system(size: 14, weight: .semibold))
-                        Text("The first index can take a while. Files become searchable as they finish, and you can stop at any time.")
-                            .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if model.indexedCount > 0 {
+                    let files = model.indexedCount == 1 ? "file" : "files"
+                    header("Ready to search", detail: "Your index of \(model.indexedCount.formatted()) \(files) is ready to use with the updated model.")
+                    HStack(spacing: 14) {
+                        PaintedLogo(size: 56, animating: !reduceMotion && model.indexing)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("You’re all set").font(.system(size: 14, weight: .semibold))
+                            Text("Your existing index was preserved. New and changed files will keep updating automatically.")
+                                .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
                     }
+                    .padding(18).frame(maxWidth: .infinity, alignment: .leading).background(card)
+                } else {
+                    header("Ready to index", detail: "DocuFind will read \(model.roots.count == 1 ? "your folder" : "your \(model.roots.count) folders") and build a private index on this Mac.")
+                    HStack(spacing: 14) {
+                        PaintedLogo(size: 56, animating: !reduceMotion && model.indexing)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(model.indexing ? "Indexing started" : "Start when you are ready").font(.system(size: 14, weight: .semibold))
+                            Text("The first index can take a while. Files become searchable as they finish, and you can stop at any time.")
+                                .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(18).frame(maxWidth: .infinity, alignment: .leading).background(card)
                 }
-                .padding(18).frame(maxWidth: .infinity, alignment: .leading).background(card)
             } else {
-                header("Install the search model", detail: "DocuFind runs the model on this Mac's Neural Engine. Setup downloads it once with its runtime (about 3.5 GB). After that, search works offline.")
+                header("Install the search model", detail: "Setup installs the local runtime and downloads the search model once (about 2.6 GB). After that, search works completely offline.")
                 VStack(alignment: .leading, spacing: 12) {
                     if settingUp {
                         SetupProgressView(model: model)
@@ -257,13 +271,19 @@ struct OnboardingView: View {
                     .buttonStyle(.borderedProminent).disabled(!hasAccess)
             case 3:
                 // Setup can't be put off: without the model there is nothing to search with.
-                if !setupNeeded { Button("Not now", action: onFinish) }
-                Button("Start Indexing") {
-                    Task { await model.index() }
-                    onFinish()
+                if !setupNeeded && model.indexedCount > 0 {
+                    Button("Start Searching", action: onFinish)
+                        .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+                        .disabled(!model.connected)
+                } else {
+                    if !setupNeeded { Button("Not now", action: onFinish) }
+                    Button("Start Indexing") {
+                        Task { await model.index() }
+                        onFinish()
+                    }
+                    .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+                    .disabled(setupNeeded || !model.connected || model.indexing || model.roots.isEmpty)
                 }
-                .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
-                .disabled(setupNeeded || !model.connected || model.indexing || model.roots.isEmpty)
             default:
                 Button(step == 0 ? "Get Started" : "Continue") {
                     // Setup runs while the remaining steps are filled in.

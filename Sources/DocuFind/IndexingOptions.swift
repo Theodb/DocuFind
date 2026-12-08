@@ -7,16 +7,16 @@ struct IndexingOptionsSection: View {
     var body: some View {
         SettingsSection("Indexing") {
             SettingsSurface {
-                row("Skip machine-made files",
-                    detail: "Downloaded models, test fixtures and tokenizer vocabularies such as merges.txt.",
+                row("Skip auto-generated files",
+                    detail: "Leaves out files created by apps and tools, such as lock files, minified assets, test data, and downloaded AI models.",
                     key: "skipMachineFiles")
                 SettingsDivider()
                 row("Read only the start of very long text files",
-                    detail: "Logs and dumps stop after about 360,000 characters. PDFs are always read in full.",
+                    detail: "Large logs and raw text exports stop after about 360,000 characters. PDFs are always read in full.",
                     key: "limitLongFiles")
                 SettingsDivider()
-                row("Index important files first",
-                    detail: "Your Desktop, Documents and recent files come before output, cache and log folders.",
+                row("Index personal folders first",
+                    detail: "Desktop, Documents, Downloads and recent files come before output, cache and log folders.",
                     key: "importantFirst")
             }
             if let summary = skippedSummary { SettingsNote(summary) }
@@ -29,15 +29,20 @@ struct IndexingOptionsSection: View {
             .disabled(model.indexing || !model.connected)
     }
 
-    /// "The last update skipped 1,234 machine-made files: 1,200 in model folders, 34 tokenizer files."
+    /// "The last update skipped 1,234 auto-generated files: 1,200 in AI model folders, 34 generated files."
     private var skippedSummary: String? {
         let counts = model.autoSkipped.filter { $0.value > 0 }.sorted { $0.value > $1.value }
         guard !counts.isEmpty else { return nil }
         let total = counts.reduce(0) { $0 + $1.value }
         let parts = counts.map { reason, count in
-            reason == "tokenizer files" ? "\(count.formatted()) tokenizer files" : "\(count.formatted()) in \(reason)"
+            switch reason {
+            case "tokenizer files": return "\(count.formatted()) vocabulary files"
+            case "generated files": return "\(count.formatted()) generated files"
+            case "model folders": return "\(count.formatted()) in AI model folders"
+            default: return "\(count.formatted()) in \(reason)"
+            }
         }
-        return "The last update skipped \(total.formatted()) machine-made files: " + parts.joined(separator: ", ") + "."
+        return "The last update skipped \(total.formatted()) auto-generated files: " + parts.joined(separator: ", ") + "."
     }
 }
 

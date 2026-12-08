@@ -463,8 +463,8 @@ struct QuickSearchView: View {
                 .layoutPriority(-1)
                 pillButton("arrow.up.forward.app", "Open (Return)") { open(item) }
                 pillButton("folder", "Show in Finder") {
-                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
                     onLeave()
+                    FileOpener.reveal(item.path)
                 }
                 pillButton("sparkle.magnifyingglass", "Find similar") { findSimilar(item) }
             }
@@ -653,6 +653,8 @@ struct QuickSearchView: View {
         refining?.cancel()
         if !text.isEmpty {
             refining = Task {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard !Task.isCancelled, searchedQuery == text, results.map(\.id) == found.map(\.id) else { return }
                 let better = await model.refinedSnippets(for: found, query: text)
                 // Only for the search that asked: an older one's passages must not land on newer results.
                 guard !Task.isCancelled, searchedQuery == text, results.map(\.id) == found.map(\.id) else { return }
@@ -745,27 +747,29 @@ private struct CoverFlow: View {
         ZStack {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                 let offset = index - selection
-                let size = self.size(offset)
-                card(item, centred: offset == 0)
-                    // The artwork keeps the centre size; this frame is a window onto it, so a sliver
-                    // widening into the centre reveals more of the same image instead of rescaling it.
-                    .frame(width: size.width, height: size.height)
-                    .clipShape(RoundedRectangle(cornerRadius: min(26, size.width / 2), style: .continuous))
-                    .contentShape(RoundedRectangle(cornerRadius: min(26, size.width / 2), style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: min(26, size.width / 2), style: .continuous)
-                        .strokeBorder(.white.opacity(offset == 0 ? 0.35 : 0.2), lineWidth: 1))
-                    .offset(x: position(offset))
-                    .opacity(abs(offset) > slivers.count ? 0 : 1)
-                    .zIndex(Double(10 - abs(offset)))
-                    .onTapGesture { offset == 0 ? (item.kind == "audio" ? () : onOpen(item)) : onSelect(index) }
-                    .allowsHitTesting(abs(offset) <= slivers.count)
-                    .accessibilityHidden(abs(offset) > slivers.count)
-                    .accessibilityLabel(item.title)
-                    .accessibilityAddTraits(offset == 0 ? [.isButton, .isSelected] : .isButton)
+                if abs(offset) <= slivers.count + 1 {
+                    let size = self.size(offset)
+                    card(item, offset: offset)
+                        // The artwork keeps the centre size; this frame is a window onto it, so a sliver
+                        // widening into the centre reveals more of the same image instead of rescaling it.
+                        .frame(width: size.width, height: size.height)
+                        .clipShape(RoundedRectangle(cornerRadius: min(26, size.width / 2), style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: min(26, size.width / 2), style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: min(26, size.width / 2), style: .continuous)
+                            .strokeBorder(.white.opacity(offset == 0 ? 0.35 : 0.2), lineWidth: 1))
+                        .offset(x: position(offset))
+                        .opacity(abs(offset) > slivers.count ? 0 : 1)
+                        .zIndex(Double(10 - abs(offset)))
+                        .onTapGesture { offset == 0 ? (item.kind == "audio" ? () : onOpen(item)) : onSelect(index) }
+                        .allowsHitTesting(abs(offset) <= slivers.count)
+                        .accessibilityHidden(abs(offset) > slivers.count)
+                        .accessibilityLabel(item.title)
+                        .accessibilityAddTraits(offset == 0 ? [.isButton, .isSelected] : .isButton)
+                }
             }
         }
         .frame(width: 780, height: centre.height)
-        .animation(reduceMotion ? nil : .spring(response: 0.5, dampingFraction: 0.9), value: selection)
+        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86), value: selection)
         .contentShape(Rectangle())
         .gesture(DragGesture(minimumDistance: 12).onChanged { value in
             // Swipe or drag sideways to move, one match per 70 points.
@@ -778,24 +782,24 @@ private struct CoverFlow: View {
         }.onEnded { _ in dragSteps = 0 })
     }
 
-    /// A cropped artwork layer that is always there, and the full card (whole photo, label,
-    /// passage or player) cross-fading in as the card reaches the centre.
-    private func card(_ item: SearchItem, centred: Bool) -> some View {
-        ZStack {
-            FileCover(item: item, minimal: true)
+    /// A lightweight cropped artwork layer for slivers, and the full interactive card only near the centre.
+    private func card(_ item: SearchItem, offset: Int) -> some View {
+        let centred = offset == 0
+        return ZStack {
+            FileCover(item: item, minimal: true, blurredBackdrop: false, cardPixels: 480)
                 .frame(width: centre.width, height: centre.height)
-            Group {
-                if item.kind == "text" {
-                    // Like a recording: the same paint as the sliver, with the page floating on it, so opening the card
-                    // only reveals more paint and the page fades in on top.
-                    DocumentOnPaint(item: item, terms: terms)
-                } else {
-                    FileCover(item: item, terms: terms, paperLines: 3, paperSize: 11, playable: centred)
+            if abs(offset) <= 1 {
+                Group {
+                    if item.kind == "text" {
+                        DocumentOnPaint(item: item, terms: terms)
+                    } else {
+                        FileCover(item: item, terms: terms, paperLines: 3, paperSize: 11, playable: centred, blurredBackdrop: centred, cardPixels: 720)
+                    }
                 }
+                .frame(width: centre.width, height: centre.height)
+                .opacity(centred ? 1 : 0)
+                .allowsHitTesting(centred)
             }
-            .frame(width: centre.width, height: centre.height)
-            .opacity(centred ? 1 : 0)
-            .allowsHitTesting(centred)
         }
     }
 

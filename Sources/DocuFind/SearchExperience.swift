@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
 struct SearchExperience: View {
     @ObservedObject var model: AppModel
     var focus: FocusState<Bool>.Binding
+    var isActive = true
     let onSetUpLibrary: () -> Void
     @Namespace private var namespace
     @State private var preview: SearchItem?
@@ -17,13 +18,22 @@ struct SearchExperience: View {
     @Environment(\.colorScheme) private var colorScheme
     /// The match shown in the spotlight card; nil means the best match.
     @State private var focusedID: SearchItem.ID?
+    @State private var folderFilter: String?
+    @State private var typeFilter: String?
     @State private var scrollRequest = 0
     @State private var keyMonitor: Any?
 
     private var showingResults: Bool { model.hasSearched }
     /// The words of the search that produced the results, not whatever the field holds now.
     private var terms: [String] { SearchTerms.parse(model.searchedQuery) }
-    private var visible: [SearchItem] { model.filter == "all" ? model.results : model.results.filter { $0.kind == model.filter } }
+    private var kindFiltered: [SearchItem] { model.filter == "all" ? model.results : model.results.filter { $0.kind == model.filter } }
+    private var visible: [SearchItem] {
+        kindFiltered.filter { item in
+            if let typeFilter, SearchTerms.subtype(for: item) != typeFilter { return false }
+            if let folderFilter, SearchTerms.folder(of: item) != folderFilter { return false }
+            return true
+        }
+    }
     private var bestScore: Double { model.results.map(\.score).max() ?? 0 }
     private var canSearch: Bool {
         model.connected && model.dependenciesReady && !model.searching && !model.installing
@@ -49,14 +59,32 @@ struct SearchExperience: View {
                     proxy.scrollTo(Self.top, anchor: .top)
                     PassagePlayer.shared.stop()
                     focusedID = nil
+                    folderFilter = nil
+                    typeFilter = nil
                     // A preview of the old results would show stale data.
                     preview = nil
                     // Hand the arrow keys to the results once they arrive.
                     if !model.results.isEmpty { focus.wrappedValue = false }
+                    // Warm the first 12 photo thumbnails off the main thread so scrolling starts pre-decoded.
+                    let imagePaths = model.results.filter { $0.kind == "image" }.prefix(12).map(\.path)
+                    if !imagePaths.isEmpty {
+                        Task.detached(priority: .utility) {
+                            for path in imagePaths {
+                                _ = await ThumbnailCache.shared.image(path: path, maxPixels: 480)
+                            }
+                        }
+                    }
                 }
-                .onChange(of: model.filter) { _, _ in focusedID = nil; PassagePlayer.shared.stop() }
+                .onChange(of: model.filter) { _, _ in
+                    focusedID = nil
+                    folderFilter = nil
+                    typeFilter = nil
+                    PassagePlayer.shared.stop()
+                }
+                .onChange(of: folderFilter) { _, _ in focusedID = nil; PassagePlayer.shared.stop() }
+                .onChange(of: typeFilter) { _, _ in focusedID = nil; PassagePlayer.shared.stop() }
                 .onChange(of: scrollRequest) { _, _ in
-                    withAnimation(.smooth(duration: 0.45)) { proxy.scrollTo(Self.top, anchor: .top) }
+                    withAnimation(.snappy(duration: 0.25)) { proxy.scrollTo(Self.top, anchor: .top) }
                 }
                 .onChange(of: showingResults) { _, _ in proxy.scrollTo(Self.top, anchor: .top) }
             }
@@ -78,7 +106,7 @@ struct SearchExperience: View {
                     .padding(.horizontal, 28)
             }
         }
-        .animation(.smooth(duration: 0.5), value: showingResults)
+        .animation(.snappy(duration: 0.22), value: showingResults)
         .overlay {
             // The preview floats over a dimmed page; clicking outside it, Esc or Done goes back.
             if let item = preview {
@@ -112,7 +140,7 @@ struct SearchExperience: View {
                 .onExitCommand { closePreview() }
             }
         }
-        .animation(.spring(response: 0.35, dampingFraction: 0.86), value: preview?.id)
+        .animation(.snappy(duration: 0.22), value: preview?.id)
         // The keyboard tour over the real page; hidden while a preview covers it.
         .overlayPreferenceValue(TourAnchorKey.self) { anchors in
             if preview == nil, let step = model.tourStep, !step.inQuickBar { TourOverlay(model: model, anchors: anchors) }
@@ -139,8 +167,8 @@ struct SearchExperience: View {
     }
 
     private func handleKey(_ event: NSEvent) -> Bool {
-        // Only the main window, with no modifier, and not while typing in a field or recording a search.
-        guard let window = event.window, window.isKeyWindow, window.identifier?.rawValue.hasPrefix("main") == true,
+        // Only when the Search page is active, in the main window, with no modifier, and not while typing or recording.
+        guard isActive, let window = event.window, window.isKeyWindow, window.identifier?.rawValue.hasPrefix("main") == true,
               event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
               !(window.firstResponder is NSText), !QueryRecorder.shared.isRecording else { return false }
         if let item = preview {
@@ -233,14 +261,16 @@ struct SearchExperience: View {
             .frame(maxWidth: .infinity)
             // The launch screen's painted glow, faint, behind the field only.
             .background(alignment: .top) {
-                // Painted at a quarter size and scaled up: it is blurred anyway, and painting is costly.
-                // The seed keeps the app's earlier name, so the artwork stays the same.
+                // Pre-flattened soft aura with generous transparent margin before drawingGroup() so the
+                // Gaussian blur fades completely to zero with no rectangular clipping edges.
                 PaintedCoverView(key: "magnifind-home-glow", palette: .aura)
-                    .frame(width: 225, height: 105)
-                    .scaleEffect(4)
-                    .frame(width: 900, height: 300)
+                    .frame(width: 225, height: 75)
                     .clipShape(Ellipse())
-                    .blur(radius: 90)
+                    .padding(72)
+                    .blur(radius: 22)
+                    .drawingGroup()
+                    .scaleEffect(3.4)
+                    .frame(width: 900, height: 300)
                     .opacity(0.2)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
@@ -315,7 +345,17 @@ struct SearchExperience: View {
                     filterBar
                 }
             }
-            .padding(.top, 88).padding(.bottom, 24)
+            .padding(.top, 88).padding(.bottom, quickFilterVisible ? 12 : 24)
+            .zIndex(2)
+            if quickFilterVisible {
+                QuickFilterChips(
+                    items: kindFiltered,
+                    typeFilter: $typeFilter,
+                    folderFilter: $folderFilter
+                )
+                .padding(.bottom, 20)
+                .zIndex(2)
+            }
             if model.searching {
                 // A search typed while the model loads waits for it: said, so the wait isn't a mystery.
                 if SearchStatusNote.shows(model, includeIndexing: false) {
@@ -335,15 +375,17 @@ struct SearchExperience: View {
                 )
                 if visible.count > 1 {
                     sectionHeader("All matches", detail: "\(visible.count) files").padding(.top, 56)
-                    LazyVGrid(columns: Self.gridColumns, alignment: .leading, spacing: 28) {
-                        ForEach(visible) { item in
-                            // Clicking a card brings it into the spotlight; double-click opens the file.
-                            ResultCard(item: item, terms: terms, strength: MatchStrength(score: item.score, best: bestScore),
-                                       focused: item.id == visible[focusedIndex].id,
-                                       onPreview: { focus(on: item) }, onOpen: { open(item) },
-                                       onReveal: { reveal(item) }, onSimilar: { findSimilar(item) })
-                        }
-                    }
+                    ResultsGrid(
+                        items: visible,
+                        terms: terms,
+                        bestScore: bestScore,
+                        focusedID: spotlight.id,
+                        onPreview: { focus(on: $0) },
+                        onOpen: { open($0) },
+                        onReveal: { reveal($0) },
+                        onSimilar: { findSimilar($0) }
+                    )
+                    .equatable()
                 }
             } else {
                 emptyResults
@@ -368,18 +410,31 @@ struct SearchExperience: View {
         }
     }
 
+    private var quickFilterVisible: Bool {
+        !model.searching && kindFiltered.count > 2
+    }
+
     private var emptyResults: some View {
-        VStack(spacing: 8) {
-            Text(model.results.isEmpty ? "Nothing close to this yet" : "No \(KindFilter.name(model.filter).lowercased()) match this")
+        let hasQuickFilter = folderFilter != nil || typeFilter != nil
+        return VStack(spacing: 8) {
+            Text(model.results.isEmpty ? "Nothing close to this yet"
+                 : hasQuickFilter ? "No matches for this filter"
+                 : "No \(KindFilter.name(model.filter).lowercased()) match this")
                 .font(.system(size: 19, weight: .semibold))
             Text(model.results.isEmpty
                  ? (model.indexing ? "DocuFind is still indexing, and files become searchable as they finish. Try again in a little while."
                     : model.indexedCount == 0 ? "Index a folder first, then search again." : "Try describing it another way, or search with a file that looks or sounds like it.")
+                 : hasQuickFilter ? "Clear the active folder or file-type filter to see all \(kindFiltered.count) matches."
                  : "Switch back to All to see all \(model.results.count) matches.")
                 .font(.system(size: 13)).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            if hasQuickFilter {
+                Button("Clear filters") { folderFilter = nil; typeFilter = nil }
+                    .buttonStyle(.bordered).controlSize(.small).padding(.top, 4)
+            }
         }
         .padding(44).frame(maxWidth: .infinity)
-        .background(RoundedRectangle(cornerRadius: 28, style: .continuous).fill(Color.primary.opacity(0.045)))
+        .background(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
     }
 
     private var title: String {
@@ -438,7 +493,7 @@ struct SearchExperience: View {
     private func open(_ item: SearchItem) {
         FileOpener.open(item, query: model.searchedQuery)
     }
-    private func reveal(_ item: SearchItem) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)]) }
+    private func reveal(_ item: SearchItem) { FileOpener.reveal(item.path) }
     private func findSimilar(_ item: SearchItem) {
         model.reference = URL(fileURLWithPath: item.path)
         model.query = ""
@@ -465,41 +520,58 @@ private struct SearchField: View {
     /// The field's width, measured outside the glass.
     @State private var width: CGFloat = 0
 
-    var body: some View {
-        MagniGlassContainer(radius: compact ? 21 : 26, prominent: true) {
-            HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass").font(.system(size: compact ? 14 : 18, weight: .medium)).foregroundStyle(.secondary)
-                if recorder.isRecording {
-                    RecordingStrip(recorder: recorder, compact: compact)
-                    Button { recorder.cancel() } label: { Image(systemName: "xmark").font(.system(size: compact ? 11 : 13, weight: .semibold)) }
-                        .buttonStyle(.plain).foregroundStyle(.secondary)
-                        .help("Discard the recording").accessibilityLabel("Discard recording")
-                    Button { recorder.stop() } label: {
-                        RoundedRectangle(cornerRadius: 3).fill(.white).frame(width: compact ? 10 : 13, height: compact ? 10 : 13)
-                            .frame(width: compact ? 30 : 44, height: compact ? 30 : 44)
-                            .background(Circle().fill(Color.red))
-                    }
-                    .buttonStyle(.plain)
-                    .keyboardShortcut(.defaultAction)
-                    .help("Stop and search (Return)").accessibilityLabel("Stop recording and search")
-                } else {
-                    inputRow
+    private var fieldContent: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass").font(.system(size: compact ? 14 : 18, weight: .medium)).foregroundStyle(.secondary)
+            if recorder.isRecording {
+                RecordingStrip(recorder: recorder, compact: compact)
+                Button { recorder.cancel() } label: { Image(systemName: "xmark").font(.system(size: compact ? 11 : 13, weight: .semibold)) }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .help("Discard the recording").accessibilityLabel("Discard recording")
+                Button { recorder.stop() } label: {
+                    RoundedRectangle(cornerRadius: 3).fill(.white).frame(width: compact ? 10 : 13, height: compact ? 10 : 13)
+                        .frame(width: compact ? 30 : 44, height: compact ? 30 : 44)
+                        .background(Circle().fill(Color.red))
                 }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.defaultAction)
+                .help("Stop and search (Return)").accessibilityLabel("Stop recording and search")
+            } else {
+                inputRow
             }
-            .padding(.leading, compact ? 14 : 18).padding(.trailing, compact ? 5 : 8)
-            // The glass hosts its content separately and would grow to the text's full width,
-            // so the content takes the width measured outside it.
-            .frame(width: width > 0 ? width : nil, height: compact ? 40 : 52)
+        }
+        .padding(.leading, compact ? 14 : 18).padding(.trailing, compact ? 5 : 8)
+    }
+
+    var body: some View {
+        Group {
+            if compact {
+                // Avoid NSGlassEffectView floating over a ScrollView: Liquid Glass refracts the scrolling
+                // results behind it on every frame. A crisp translucent surface stays 120 Hz smooth.
+                fieldContent
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 40)
+                    .background(RoundedRectangle(cornerRadius: 21, style: .continuous).fill(Color(nsColor: .controlBackgroundColor).opacity(0.92)))
+                    .overlay(RoundedRectangle(cornerRadius: 21, style: .continuous).strokeBorder(Color.primary.opacity(0.11)))
+                    .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
+            } else {
+                MagniGlassContainer(radius: 26, prominent: true) {
+                    fieldContent
+                        // The glass hosts its content separately and would grow to the text's full width,
+                        // so the content takes the width measured outside it.
+                        .frame(width: width > 0 ? width : nil, height: 52)
+                }
+                .background(GeometryReader { geometry in
+                    Color.clear
+                        .onAppear { width = geometry.size.width }
+                        .onChange(of: geometry.size.width) { _, value in width = value }
+                })
+                // Keep the glow around the edge; the field itself stays calm and readable.
+                .background(RoundedRectangle(cornerRadius: 26, style: .continuous).fill(Color(nsColor: .windowBackgroundColor).opacity(0.86)))
+            }
         }
         .frame(height: compact ? 40 : 52)
         .animation(.smooth(duration: 0.2), value: canSearch)
-        .background(GeometryReader { geometry in
-            Color.clear
-                .onAppear { width = geometry.size.width }
-                .onChange(of: geometry.size.width) { _, value in width = value }
-        })
-        // Keep the glow around the edge; the field itself stays calm and readable.
-        .background(RoundedRectangle(cornerRadius: compact ? 21 : 26, style: .continuous).fill(Color(nsColor: .windowBackgroundColor).opacity(0.86)))
         .background { SearchAura(busy: model.searching || recorder.isRecording, compact: compact) }
         .overlay {
             RoundedRectangle(cornerRadius: compact ? 21 : 26, style: .continuous)
@@ -617,10 +689,11 @@ struct SearchAura: View {
                 .padding(.horizontal, compact ? -14 : -26)
                 .padding(.vertical, compact ? -8 : -18)
                 .clipShape(Capsule())
-                // A transparent margin lets the blur fade all the way out instead of stopping at an edge.
-                .padding(blurRadius * 2)
+                // A generous transparent margin lets the blur fade all the way to zero before drawingGroup().
+                .padding(blurRadius * 3)
                 .blur(radius: blurRadius)
-                .padding(-blurRadius * 2)
+                .drawingGroup()
+                .padding(-blurRadius * 3)
                 .opacity(busy ? 1 : (compact ? 0.45 : 0.5))
                 .animation(.easeInOut(duration: 0.4), value: busy)
                 .allowsHitTesting(false)
@@ -674,7 +747,8 @@ struct MatchNavigator: View {
                 Text("Match \(position.index + 1) of \(position.count)")
                     .font(.system(size: 11.5, weight: .semibold)).monospacedDigit()
                     .padding(.horizontal, 10).frame(height: 24)
-                    .background(.regularMaterial, in: Capsule())
+                    .background(Color(nsColor: .windowBackgroundColor).opacity(0.88), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.10)))
                     .padding(.bottom, 10)
             }
         }
@@ -684,9 +758,9 @@ struct MatchNavigator: View {
         Button(action: action) {
             Image(systemName: symbol).font(.system(size: 15, weight: .bold))
                 .frame(width: 40, height: 40)
-                .background(.regularMaterial, in: Circle())
-                .overlay(Circle().strokeBorder(.white.opacity(0.2)))
-                .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+                .background(Color(nsColor: .windowBackgroundColor).opacity(0.88), in: Circle())
+                .overlay(Circle().strokeBorder(Color.primary.opacity(0.12)))
+                .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
@@ -790,47 +864,128 @@ private struct KindFilter: View {
     static func name(_ kind: String) -> String { kinds.first { $0.0 == kind }?.1 ?? "Files" }
 
     var body: some View {
-        // Each variant has its own glass: the glass hosts its content separately, so it needs a fixed size.
-        WidthSwitch(threshold: 470, alignment: .leading) {
-            bar(labelled: true)
-        } narrow: {
-            bar(labelled: false)
-        }
-        .fixedSize(horizontal: true, vertical: false)
+        bar(labelled: true)
     }
 
     private func bar(labelled: Bool) -> some View {
-        MagniGlassContainer(radius: 19) {
-            HStack(spacing: 2) {
-                ForEach(Self.kinds, id: \.0) { kind, label, symbol in
-                    Button { withAnimation(.spring(response: 0.4, dampingFraction: 0.75)) { selection = kind } } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: symbol).font(.system(size: 11))
-                            if labelled {
-                                Text(label).font(.system(size: 12.5, weight: selection == kind ? .semibold : .regular))
-                            }
-                            Text("\(counts[kind] ?? 0)").font(.system(size: 11)).foregroundStyle(.tertiary).monospacedDigit()
+        HStack(spacing: 2) {
+            ForEach(Self.kinds, id: \.0) { kind, label, symbol in
+                Button { withAnimation(.snappy(duration: 0.22)) { selection = kind } } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: symbol).font(.system(size: 11))
+                        if labelled {
+                            Text(label).font(.system(size: 12.5, weight: selection == kind ? .semibold : .regular))
                         }
-                        .fixedSize()
-                        .foregroundStyle(selection == kind ? Color.primary : Color.secondary)
-                        .padding(.horizontal, 12).frame(height: 30)
-                        .background {
-                            if selection == kind {
-                                Capsule().fill(Color(nsColor: .controlBackgroundColor))
-                                    .shadow(color: .black.opacity(0.08), radius: 4, y: 2)
-                                    .matchedGeometryEffect(id: "selection", in: namespace)
-                            }
-                        }
-                        .contentShape(Capsule())
+                        Text("\(counts[kind] ?? 0)").font(.system(size: 11)).foregroundStyle(.tertiary).monospacedDigit()
                     }
-                    .buttonStyle(.plain)
-                    .help(labelled ? "" : label)
-                    .accessibilityLabel("\(label), \(counts[kind] ?? 0)")
-                    .accessibilityAddTraits(selection == kind ? .isSelected : [])
+                    .fixedSize()
+                    .foregroundStyle(selection == kind ? Color.primary : Color.secondary)
+                    .padding(.horizontal, 12).frame(height: 30)
+                    .background {
+                        if selection == kind {
+                            Capsule().fill(Color(nsColor: .controlBackgroundColor))
+                                .shadow(color: .black.opacity(0.08), radius: 3, y: 1)
+                                .matchedGeometryEffect(id: "selection", in: namespace)
+                        }
+                    }
+                    .contentShape(Capsule())
                 }
-            }.padding(4)
+                .buttonStyle(.plain)
+                .help(labelled ? "" : label)
+                .accessibilityLabel("\(label), \(counts[kind] ?? 0)")
+                .accessibilityAddTraits(selection == kind ? .isSelected : [])
+            }
         }
+        .padding(4)
+        .background(Capsule().fill(Color.primary.opacity(0.055)))
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
         .fixedSize()
+    }
+}
+
+/// Instant 0ms client-side chips for narrowing results by specific file type (PDF, Markdown, Code…) or folder.
+private struct QuickFilterChips: View {
+    let items: [SearchItem]
+    @Binding var typeFilter: String?
+    @Binding var folderFilter: String?
+
+    private var subtypes: [(name: String, count: Int)] {
+        var counts: [String: Int] = [:]
+        for item in items { counts[SearchTerms.subtype(for: item), default: 0] += 1 }
+        guard counts.count >= 2 else { return [] }
+        return counts.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+            .prefix(5)
+            .map { ($0.key, $0.value) }
+    }
+
+    private var folders: [(name: String, count: Int)] {
+        var counts: [String: Int] = [:]
+        for item in items {
+            let name = SearchTerms.folder(of: item)
+            if !name.isEmpty { counts[name, default: 0] += 1 }
+        }
+        guard counts.count >= 2 else { return [] }
+        return counts.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+            .prefix(4)
+            .map { ($0.key, $0.value) }
+    }
+
+    var body: some View {
+        let typeChips = subtypes
+        let folderChips = folders
+        if !typeChips.isEmpty || !folderChips.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(typeChips, id: \.name) { entry in
+                        chip(label: entry.name, count: entry.count, symbol: nil, selected: typeFilter == entry.name) {
+                            typeFilter = (typeFilter == entry.name) ? nil : entry.name
+                        }
+                    }
+                    if !typeChips.isEmpty && !folderChips.isEmpty {
+                        Capsule().fill(Color.primary.opacity(0.14)).frame(width: 1, height: 14).padding(.horizontal, 4)
+                    }
+                    ForEach(folderChips, id: \.name) { entry in
+                        chip(label: entry.name, count: entry.count, symbol: "folder", selected: folderFilter == entry.name) {
+                            folderFilter = (folderFilter == entry.name) ? nil : entry.name
+                        }
+                    }
+                    if typeFilter != nil || folderFilter != nil {
+                        Button {
+                            typeFilter = nil
+                            folderFilter = nil
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
+                                Text("Clear").font(.system(size: 11.5, weight: .medium))
+                            }
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 9).frame(height: 26)
+                            .background(Capsule().fill(Color.primary.opacity(0.05)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    private func chip(label: String, count: Int, symbol: String?, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let symbol {
+                    Image(systemName: symbol).font(.system(size: 10, weight: .semibold))
+                }
+                Text(label).font(.system(size: 11.5, weight: selected ? .semibold : .medium)).lineLimit(1)
+                Text("\(count)").font(.system(size: 10.5)).monospacedDigit()
+                    .foregroundStyle(selected ? Color(nsColor: .windowBackgroundColor).opacity(0.8) : Color.secondary.opacity(0.75))
+            }
+            .foregroundStyle(selected ? Color(nsColor: .windowBackgroundColor) : Color.primary.opacity(0.85))
+            .padding(.horizontal, 10).frame(height: 26)
+            .background(Capsule().fill(selected ? Color.primary : Color.primary.opacity(0.055)))
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(selected ? 0 : 0.08), lineWidth: 0.5))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -1018,6 +1173,63 @@ private struct ScopeBar: View {
     }
 }
 
+/// Non-lazy adaptive grid for the ≤ 40 search results. Keeping all ≤ 40 cards mounted prevents macOS SwiftUI's
+/// LazyVGrid from destroying and rebuilding rows (re-shaping text, respawning tasks, invalidating layout) on
+/// every scroll pass, turning scrolling into pure GPU layer translation.
+private struct ResultsGrid: View, Equatable {
+    let items: [SearchItem]
+    let terms: [String]
+    let bestScore: Double
+    let focusedID: SearchItem.ID
+    let onPreview: (SearchItem) -> Void
+    let onOpen: (SearchItem) -> Void
+    let onReveal: (SearchItem) -> Void
+    let onSimilar: (SearchItem) -> Void
+
+    @State private var columns = 4
+
+    static func == (lhs: ResultsGrid, rhs: ResultsGrid) -> Bool {
+        lhs.items == rhs.items && lhs.terms == rhs.terms && lhs.bestScore == rhs.bestScore && lhs.focusedID == rhs.focusedID
+    }
+
+    var body: some View {
+        let count = max(2, columns)
+        let rowCount = (items.count + count - 1) / count
+        VStack(alignment: .leading, spacing: 28) {
+            ForEach(0..<rowCount, id: \.self) { row in
+                HStack(alignment: .top, spacing: 20) {
+                    ForEach(0..<count, id: \.self) { col in
+                        let idx = row * count + col
+                        if idx < items.count {
+                            let item = items[idx]
+                            ResultCard(
+                                item: item,
+                                terms: terms,
+                                strength: MatchStrength(score: item.score, best: bestScore),
+                                focused: item.id == focusedID,
+                                onPreview: { onPreview(item) },
+                                onOpen: { onOpen(item) },
+                                onReveal: { onReveal(item) },
+                                onSimilar: { onSimilar(item) }
+                            )
+                            .id(item.id)
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                        } else {
+                            Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
+                        }
+                    }
+                }
+            }
+        }
+        .background(alignment: .top) {
+            Color.clear.frame(maxWidth: .infinity).frame(height: 0)
+                .onGeometryChange(for: Int.self, of: { max(2, Int(($0.size.width + 20) / 220)) }) { value in
+                    columns = value
+                }
+        }
+    }
+}
+
 private struct ResultCard: View {
     let item: SearchItem
     let terms: [String]
@@ -1028,43 +1240,65 @@ private struct ResultCard: View {
     let onReveal: () -> Void
     let onSimilar: () -> Void
     @State private var hovering = false
+    @State private var hoverTask: Task<Void, Never>?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            FileCover(item: item, terms: terms, paperLines: 3)
+        VStack(alignment: .leading, spacing: 10) {
+            FileCover(item: item, terms: terms, paperLines: 4, paperSize: 11.5, blurredBackdrop: false, cardPixels: 480, framed: false, showPhotoBadge: false)
                 .aspectRatio(16 / 10, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color.primary.opacity(0.06)))
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.primary.opacity(hovering ? 0.22 : 0.10), lineWidth: hovering ? 1 : 0.5))
                 .overlay {
                     if focused {
-                        RoundedRectangle(cornerRadius: 24, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.85), lineWidth: 2.5)
-                            .padding(-5)
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .strokeBorder(Color.accentColor.opacity(0.9), lineWidth: 2)
+                            .padding(-4)
                     }
                 }
                 .overlay(alignment: .topTrailing) {
-                    Button(action: onSimilar) {
-                        Text("Find similar").font(.system(size: 11, weight: .semibold))
-                            .padding(.horizontal, 10).frame(height: 26)
-                            .background(.regularMaterial, in: Capsule())
+                    if hovering {
+                        Button(action: onSimilar) {
+                            Text("Find similar").font(.system(size: 11, weight: .semibold))
+                                .padding(.horizontal, 10).frame(height: 26)
+                                .background(Color(nsColor: .windowBackgroundColor).opacity(0.92), in: Capsule())
+                                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12)))
+                        }
+                        .buttonStyle(.plain).padding(10)
+                        .accessibilityLabel("Find files similar to \(item.title)")
                     }
-                    .buttonStyle(.plain).padding(10)
-                    .opacity(hovering ? 1 : 0)
-                    .accessibilityLabel("Find files similar to \(item.title)")
                 }
-                .shadow(color: .black.opacity(hovering ? 0.16 : 0), radius: 18, y: 12)
-                .offset(y: hovering ? -3 : 0)
+                .offset(y: hovering ? -2 : 0)
             VStack(alignment: .leading, spacing: 4) {
-                Text(item.title).font(.system(size: 14, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                Text(item.title).font(.system(size: 13.5, weight: .semibold)).lineLimit(1).truncationMode(.middle)
                 // The pills keep their size; the location truncates when the card is narrow.
-                HStack(spacing: 7) {
+                HStack(spacing: 6) {
                     pills.fixedSize()
                     detail.layoutPriority(-1)
                 }
             }
+            .padding(.horizontal, 2)
         }
         .contentShape(Rectangle())
-        .onHover { value in withAnimation(.smooth(duration: 0.3)) { hovering = value } }
+        .draggable(URL(fileURLWithPath: item.path))
+        .onHover { value in
+            hoverTask?.cancel()
+            hoverTask = nil
+            if value {
+                // Debounce hover slightly so cards flying under the pointer during a scroll never trigger hover animations.
+                hoverTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 70_000_000)
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.easeOut(duration: 0.12)) { hovering = true }
+                }
+            } else if hovering {
+                withAnimation(.easeOut(duration: 0.10)) { hovering = false }
+            }
+        }
+        .onDisappear {
+            hoverTask?.cancel()
+            hoverTask = nil
+            hovering = false
+        }
         .onTapGesture(perform: onPreview)
         // Single clicks act at once; a double click also opens the file.
         .simultaneousGesture(TapGesture(count: 2).onEnded(onOpen))
@@ -1120,21 +1354,28 @@ struct SpotlightCard: View {
             }
         }
         .padding(14)
-        .background(RoundedRectangle(cornerRadius: 30, style: .continuous).fill(Color.primary.opacity(0.045)))
-        .overlay(RoundedRectangle(cornerRadius: 30, style: .continuous).strokeBorder(Color.primary.opacity(0.06)))
-        .shadow(color: .black.opacity(0.06), radius: 24, y: 16)
+        .background(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.06), radius: 10, y: 4)
+        .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .draggable(URL(fileURLWithPath: item.path))
     }
 
     private var cover: some View {
-        let base = FileCover(item: item, terms: terms, paperLines: 5, paperSize: 14, playable: true, onTap: onPreview, onDoubleTap: onOpen, scrollable: true)
-            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        // Spotlight uses crisp Retina static covers (PDFPassageCover / DocumentPage) instead of embedding an
+        // AppKit PDFView or nested ScrollView inside the main ScrollView, keeping 120 Hz scrolling silky smooth.
+        // Clicking or pressing Space opens the full interactive reader in FilePreviewSheet.
+        let base = FileCover(item: item, terms: terms, paperLines: 8, paperSize: 13.5, playable: true, onTap: onPreview, onDoubleTap: onOpen, scrollable: false, cardPixels: 900, framed: false, showPhotoBadge: false, largeCover: true)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
             .overlay { MatchNavigator(position: position, shortcutsEnabled: shortcutsEnabled, onPrevious: onPrevious, onNext: onNext) }
             .overlay(alignment: .topTrailing) {
                 if showsExpand { Button(action: onPreview) {
                     Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 12, weight: .bold))
                         .frame(width: 32, height: 32)
-                        .background(.regularMaterial, in: Circle())
-                        .overlay(Circle().strokeBorder(.white.opacity(0.2)))
+                        .background(Color(nsColor: .windowBackgroundColor).opacity(0.88), in: Circle())
+                        .overlay(Circle().strokeBorder(Color.primary.opacity(0.12)))
                 }
                 .buttonStyle(.plain).padding(10)
                 .help(item.kind == "audio" ? "Preview" : "Preview (Space)").accessibilityLabel("Open preview") }
@@ -1279,7 +1520,7 @@ struct CopiesMenu: View {
                 Section("Same file, also in") {
                     ForEach(copies, id: \.self) { path in
                         Button(SearchTerms.displayPath(path)) {
-                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                            FileOpener.reveal(path)
                         }
                     }
                 }
@@ -1314,7 +1555,17 @@ struct FileCover: View {
     var minimal = false
     /// A document as itself, with no paint around it: for the preview.
     var bare = false
-    @State private var thumbnail: NSImage?
+    /// Whether non-minimal photo covers draw a live blurred backdrop (enabled for Spotlight/Preview, off for fast grid scrolling).
+    var blurredBackdrop = true
+    /// Target decode resolution for non-bare photo thumbnails.
+    var cardPixels = 900
+    /// Whether documents get a painted outer frame (true for CoverFlow; false for clean paper cards in grid/Spotlight).
+    var framed = true
+    /// Whether photo covers show the top-left "Photo" pill (false for clean full-bleed grid/Spotlight photos).
+    var showPhotoBadge = true
+    /// Uses wider PDF crop & higher resolution when shown in Spotlight/large covers.
+    var largeCover = false
+    @State private var thumbnail: CGImage?
     /// The preview's full-resolution photo is on screen, taking the thumbnail's place.
     @State private var photoLoaded = false
     /// The page in view of a whole PDF and its page count, as it scrolls.
@@ -1356,7 +1607,8 @@ struct FileCover: View {
         }
         .font(.system(size: 11, weight: .semibold))
         .padding(.horizontal, 10).frame(height: 24)
-        .background(.regularMaterial, in: Capsule())
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.88), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.10)))
         .padding(10)
     }
 
@@ -1368,46 +1620,56 @@ struct FileCover: View {
         Label(SearchTerms.kindName(item.kind), systemImage: SearchTerms.symbol(item.kind))
             .font(.system(size: 11, weight: .semibold)).labelStyle(.titleAndIcon)
             .padding(.horizontal, 10).frame(height: 24)
-            .background(.regularMaterial, in: Capsule())
+            .background(Color(nsColor: .windowBackgroundColor).opacity(0.88), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.10)))
             .padding(10)
     }
 
     private var standardCover: some View {
-        Color.clear
+        let targetPixels = bare ? 2000 : cardPixels
+        let shownThumb: CGImage? = thumbnail ?? (item.kind == "image"
+            ? ThumbnailCache.shared.cached(path: item.path, maxPixels: targetPixels)
+            : nil)
+        return Color.clear
             .overlay {
-                if item.kind == "image", let thumbnail, minimal {
-                    Image(nsImage: thumbnail).resizable().scaledToFill()
-                } else if item.kind == "image", let thumbnail {
+                if item.kind == "image", let shownThumb, minimal || !blurredBackdrop {
+                    Image(decorative: shownThumb, scale: 1).resizable().scaledToFill().allowsHitTesting(false)
+                } else if item.kind == "image", let shownThumb {
                     // The whole photo, fitted; a blurred copy of itself fills the rest of the box.
                     // Each layer is sized to the box separately, so the fill cannot enlarge the fit.
                     Color.clear
                         .overlay {
-                            Image(nsImage: thumbnail).resizable().scaledToFill()
-                                .blur(radius: 28, opaque: true)
+                            Image(decorative: shownThumb, scale: 1).resizable().scaledToFill()
+                                .blur(radius: 24, opaque: true)
                                 .overlay(Color.black.opacity(0.12))
+                                .drawingGroup()
+                                .allowsHitTesting(false)
                         }
                         .clipped()
                         .overlay {
                             // The thumbnail until the full photo is in; in the preview, the full photo zooms.
                             if !photoLoaded {
-                                Image(nsImage: thumbnail).resizable().scaledToFit()
+                                Image(decorative: shownThumb, scale: 1).resizable().scaledToFit()
                                     .shadow(color: .black.opacity(0.25), radius: 10, y: 4)
+                                    .allowsHitTesting(false)
                             }
                         }
                         .overlay {
                             if bare && scrollable { ZoomableImage(path: item.path, onLoad: { photoLoaded = true }).id(item.path) }
                         }
                         .onChange(of: item.path) { _, _ in photoLoaded = false }
-                } else if item.kind == "text" && !minimal && bare {
+                } else if item.kind == "text" && !minimal && (bare || !framed) {
                     if item.isPDF, let page = item.page {
-                        PDFPassageCover(item: item, page: page, terms: terms)
+                        PDFPassageCover(item: item, page: page, terms: terms,
+                                        widthFraction: (bare || largeCover) ? 0.85 : 0.58,
+                                        pixelWidth: (bare || largeCover) ? 900 : 480)
                     } else {
-                        DocumentPage(item: item, terms: terms, lines: paperLines + 1, size: paperSize)
+                        DocumentPage(item: item, terms: terms, lines: paperLines + 1, size: paperSize, adaptiveScale: bare || largeCover)
                     }
                 } else if item.kind == "text" && !minimal {
                     DocumentOnPaint(item: item, terms: terms, lines: paperLines + 1, size: paperSize)
                 } else {
-                    PaintedCoverView(key: item.path, palette: palette)
+                    PaintedCoverView(key: item.path, palette: palette, large: largeCover || bare)
                 }
             }
             .overlay(alignment: .bottom) {
@@ -1428,12 +1690,18 @@ struct FileCover: View {
                         .padding(14)
                 }
             }
-            .overlay(alignment: .topLeading) { if !minimal && !bare && item.kind != "text" { kindLabel } }
+            .overlay(alignment: .topLeading) {
+                if !minimal && !bare && item.kind != "text" && (item.kind != "image" || showPhotoBadge) { kindLabel }
+            }
             .clipped()
-            .task(id: item.path) {
+            .contentShape(Rectangle())
+            .task(id: "\(item.path):\(targetPixels)") {
                 guard item.kind == "image" else { return }
-                // The preview shows the photo large, so it needs a sharper copy than the cards.
-                let image = await ThumbnailCache.shared.image(path: item.path, maxPixels: bare ? 2400 : 900).map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
+                if let cached = ThumbnailCache.shared.cached(path: item.path, maxPixels: targetPixels) {
+                    thumbnail = cached
+                    return
+                }
+                let image = await ThumbnailCache.shared.image(path: item.path, maxPixels: targetPixels)
                 if !Task.isCancelled { thumbnail = image }
             }
     }
@@ -1448,28 +1716,55 @@ struct DocumentPage: View {
     var size: CGFloat = 12.5
     /// Just the text, like a page: no type badge or passage mark (the home page's recent files).
     var plain = false
+    /// Scale typography up on large standalone covers (off for grid cards to avoid GeometryReader overhead).
+    var adaptiveScale = false
+    @Environment(\.colorScheme) private var colorScheme
     @State private var excerpt: DocumentExcerpt?
 
+    private final class ProseBox: NSObject {
+        let value: AttributedString
+        init(_ value: AttributedString) { self.value = value }
+    }
+    nonisolated(unsafe) private static let proseCache: NSCache<NSString, ProseBox> = {
+        let c = NSCache<NSString, ProseBox>()
+        c.countLimit = 250
+        return c
+    }()
+
+    private var paperColor: Color {
+        colorScheme == .dark ? Color(red: 0.96, green: 0.957, blue: 0.948) : Color(red: 0.995, green: 0.993, blue: 0.985)
+    }
+
     var body: some View {
-        // On a large cover the page reads like a page: the type grows with the space available.
-        GeometryReader { geometry in
-            let scale = min(1.3, max(1, geometry.size.height / 220))
-            page(size: size * scale, scale: scale, lines: max(lines, fitting(geometry.size.height, size: size * scale, scale: scale)))
+        let shownExcerpt = excerpt ?? DocumentExcerpt.cached(path: item.path, location: item.location, snippet: item.snippet)
+        Group {
+            if adaptiveScale {
+                GeometryReader { geometry in
+                    let scale = min(1.3, max(1, geometry.size.height / 220))
+                    page(excerpt: shownExcerpt, size: size * scale, scale: scale, lines: max(lines, fitting(geometry.size.height, size: size * scale, scale: scale)))
+                }
+            } else {
+                page(excerpt: shownExcerpt, size: size, scale: 1, lines: lines)
+            }
         }
-        .background(Color(red: 0.995, green: 0.993, blue: 0.985))
+        .background(paperColor)
+        .overlay(alignment: .bottom) {
+            // Cheap alpha-blended bottom fade instead of an offscreen .mask() render pass.
+            LinearGradient(colors: [paperColor.opacity(0), paperColor.opacity(0.85)], startPoint: .top, endPoint: .bottom)
+                .frame(height: 22)
+                .allowsHitTesting(false)
+        }
         // One element for VoiceOver: what the page is and the passage that matched.
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel([SearchTerms.fileType(item.path).name, SearchTerms.readableLocation(item), "matching passage: \(SearchTerms.readable(item.snippet))"]
+        .accessibilityLabel([SearchTerms.fileType(item.path).name, SearchTerms.readableLocation(item)]
             .compactMap { $0 }.joined(separator: ", "))
         .task(id: "\(item.path)|\(item.location ?? "")|\(item.snippet.prefix(60))") {
-            // Already read (a card scrolling back into view): shown at once. Otherwise a soft cross-fade when the
-            // file's own lines replace the indexed text.
-            if let known = DocumentExcerpt.cached(path: item.path, location: item.location, snippet: item.snippet) {
-                excerpt = known
+            if DocumentExcerpt.isCached(path: item.path, location: item.location, snippet: item.snippet) {
+                excerpt = DocumentExcerpt.cached(path: item.path, location: item.location, snippet: item.snippet)
                 return
             }
             let loaded = await DocumentExcerpt.load(path: item.path, location: item.location, snippet: item.snippet)
-            withAnimation(.easeOut(duration: 0.18)) { excerpt = loaded }
+            if !Task.isCancelled { excerpt = loaded }
         }
     }
 
@@ -1479,7 +1774,7 @@ struct DocumentPage: View {
         return Int((height - header) / (size * 1.25 + 3 * scale))
     }
 
-    private func page(size: CGFloat, scale: CGFloat, lines: Int) -> some View {
+    private func page(excerpt: DocumentExcerpt?, size: CGFloat, scale: CGFloat, lines: Int) -> some View {
         let type = SearchTerms.fileType(item.path)
         return VStack(alignment: .leading, spacing: 0) {
             if !plain {
@@ -1501,7 +1796,7 @@ struct DocumentPage: View {
                                                   startPoint: .top, endPoint: .bottom))
                         .frame(width: 3 * scale)
                 }
-                passage(size: size, scale: scale, lines: lines)
+                passage(excerpt: excerpt, size: size, scale: scale, lines: lines)
                     .foregroundStyle(Color(white: 0.22))
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -1513,12 +1808,11 @@ struct DocumentPage: View {
         // Large covers carry previous and next buttons at their sides; keep the text clear of them.
         .padding(.horizontal, scale > 1.2 ? 36 : 0)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .mask(LinearGradient(stops: [.init(color: .black, location: 0.82), .init(color: .black.opacity(0.3), location: 1)], startPoint: .top, endPoint: .bottom))
     }
 
     /// The passage as laid out in the file when it can be read back (line breaks, indentation, headings),
     /// otherwise the indexed text as prose.
-    @ViewBuilder private func passage(size: CGFloat, scale: CGFloat, lines: Int) -> some View {
+    @ViewBuilder private func passage(excerpt: DocumentExcerpt?, size: CGFloat, scale: CGFloat, lines: Int) -> some View {
         if let excerpt, excerpt.monospaced {
             // Code and data keep their columns: one line each, cut at the edge rather than wrapped.
             VStack(alignment: .leading, spacing: 2 * scale) {
@@ -1528,11 +1822,26 @@ struct DocumentPage: View {
                 }
             }
         } else if let excerpt {
-            Text(prose(excerpt, size: size)).font(.system(size: size)).lineSpacing(3 * scale).lineLimit(lines)
+            Text(cachedProse(excerpt, size: size)).font(.system(size: size)).lineSpacing(3 * scale).lineLimit(lines)
         } else {
-            Text(SearchTerms.highlighted(SearchTerms.readable(item.snippet), terms: terms))
-                .font(.system(size: size)).lineSpacing(3 * scale).lineLimit(lines)
+            Text(cachedFallbackSnippet()).font(.system(size: size)).lineSpacing(3 * scale).lineLimit(lines)
         }
+    }
+
+    private func cachedFallbackSnippet() -> AttributedString {
+        let key = "snip|\(item.path)|\(item.snippet.prefix(80))|\(terms.joined(separator: ","))" as NSString
+        if let hit = Self.proseCache.object(forKey: key) { return hit.value }
+        let built = SearchTerms.highlighted(SearchTerms.readable(item.snippet), terms: terms)
+        Self.proseCache.setObject(ProseBox(built), forKey: key)
+        return built
+    }
+
+    private func cachedProse(_ excerpt: DocumentExcerpt, size: CGFloat) -> AttributedString {
+        let key = "prose|\(item.path)|\(item.location ?? "")|\(excerpt.lines.first?.prefix(40) ?? "")|\(terms.joined(separator: ","))|\(Int(size.rounded()))" as NSString
+        if let hit = Self.proseCache.object(forKey: key) { return hit.value }
+        let built = prose(excerpt, size: size)
+        Self.proseCache.setObject(ProseBox(built), forKey: key)
+        return built
     }
 
     private func prose(_ excerpt: DocumentExcerpt, size: CGFloat) -> AttributedString {
@@ -1564,12 +1873,13 @@ struct DocumentPage: View {
     }
 }
 
-/// A painted cover with content floating on it as a rounded, softly shadowed card.
+/// A painted cover with content floating on it as a rounded card.
 struct PaintedInset<Content: View>: View {
     let key: String
     let kind: String
     /// A thin band of paint, so the page inside gets most of the card.
     var inset: CGFloat = 6
+    var elevated = false
     @ViewBuilder let content: Content
 
     var body: some View {
@@ -1577,7 +1887,8 @@ struct PaintedInset<Content: View>: View {
             .overlay {
                 content
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .shadow(color: .black.opacity(0.18), radius: 5, y: 2)
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.black.opacity(0.10), lineWidth: 0.5))
+                    .shadow(color: elevated ? .black.opacity(0.16) : .clear, radius: elevated ? 5 : 0, y: elevated ? 2 : 0)
                     .padding(inset)
             }
     }
@@ -1594,14 +1905,11 @@ struct DocumentOnPaint: View {
     var body: some View {
         PaintedInset(key: item.path, kind: item.kind, inset: inset) {
             if item.isPDF, let page = item.page {
-                PDFPassageCover(item: item, page: page, terms: terms)
+                PDFPassageCover(item: item, page: page, terms: terms, widthFraction: 0.55, pixelWidth: 480)
             } else {
                 DocumentPage(item: item, terms: terms, lines: lines, size: size)
             }
         }
-        // Flattened into one layer, so scrolling a page of results moves these cards instead of redrawing
-        // their paint, page and shadow on every frame.
-        .drawingGroup()
     }
 }
 
@@ -1669,16 +1977,17 @@ struct FolderLine: View {
 /// Says when a match contains the words as typed.
 struct ExactPill: View {
     let item: SearchItem
+    private static let labelColor = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(red: 1, green: 0.84, blue: 0.4, alpha: 1) : NSColor(red: 0.55, green: 0.38, blue: 0, alpha: 1)
+    })
     var body: some View {
         if let label {
             Label(label, systemImage: "textformat")
                 .font(.system(size: 10.5, weight: .semibold)).labelStyle(.titleAndIcon)
                 .fixedSize()
                 .padding(.horizontal, 8).padding(.vertical, 2.5)
-                .foregroundStyle(Color(nsColor: NSColor(name: nil) { appearance in
-                    appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                        ? NSColor(red: 1, green: 0.84, blue: 0.4, alpha: 1) : NSColor(red: 0.55, green: 0.38, blue: 0, alpha: 1)
-                }))
+                .foregroundStyle(Self.labelColor)
                 .background(Capsule().fill(Color(red: 1, green: 0.85, blue: 0.3).opacity(0.45)))
         }
     }
@@ -1856,10 +2165,19 @@ enum SearchTerms {
         return [readableLocation(item), folder(of: item)].compactMap { $0 }.joined(separator: " · ")
     }
 
+    private static let characterOffsetRegex = try! NSRegularExpression(pattern: #",? ?[Cc]haracter \d+"#)
+    private static let readableRegexes: [(NSRegularExpression, String)] = [
+        (try! NSRegularExpression(pattern: #"\[([^\]]*)\]\([^)]*\)"#), "$1"),
+        (try! NSRegularExpression(pattern: #"(^|\s)#{1,6}\s+"#), "$1"),
+        (try! NSRegularExpression(pattern: #"\*\*|__|`"#, options: []), ""),
+        (try! NSRegularExpression(pattern: #"(^|\s)[-*•]\s+"#), "$1"),
+    ]
+
     /// "Page 3" or "at 1:30"; the character offsets used internally ("Character 2296") are left out.
     static func readableLocation(_ item: SearchItem) -> String? {
         guard var location = item.location else { return nil }
-        if let range = location.range(of: #",? ?[Cc]haracter \d+"#, options: .regularExpression) { location.removeSubrange(range) }
+        let range = NSRange(location.startIndex..., in: location)
+        location = characterOffsetRegex.stringByReplacingMatches(in: location, range: range, withTemplate: "")
         // "50.0–80.0 seconds" (as the worker stores it) reads as "0:50–1:20", like the player.
         let parts = location.replacingOccurrences(of: " seconds", with: "").split(separator: "–").compactMap { Double($0) }
         if location.hasSuffix(" seconds"), parts.count == 2 {
@@ -1873,10 +2191,23 @@ enum SearchTerms {
     /// The passage as prose: Markdown headings, list marks, emphasis and link targets removed.
     static func readable(_ text: String) -> String {
         var result = text
-        for (pattern, template) in [(#"\[([^\]]*)\]\([^)]*\)"#, "$1"), (#"(^|\s)#{1,6}\s+"#, "$1"), (#"\*\*|__|`"#, ""), (#"(^|\s)[-*•]\s+"#, "$1")] {
-            result = result.replacingOccurrences(of: pattern, with: template, options: .regularExpression)
+        for (regex, template) in readableRegexes {
+            let range = NSRange(result.startIndex..., in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: template)
         }
         return result.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Human-readable subtype used by quick filter chips (PDF, Markdown, Code, Photo, Audio…).
+    static func subtype(for item: SearchItem) -> String {
+        switch item.kind {
+        case "image": return "Photo"
+        case "audio": return "Audio"
+        default:
+            let ext = URL(fileURLWithPath: item.path).pathExtension.lowercased()
+            if DocumentExcerpt.codeExtensions.contains(ext) { return "Code" }
+            return fileType(item.path).name
+        }
     }
 
     /// The file type as people know it: PDF, Word, Markdown…

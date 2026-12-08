@@ -24,7 +24,8 @@ struct DocumentExcerpt: Sendable, Equatable {
     static func load(path: String, location: String?, snippet: String, maxLines: Int = 14) async -> DocumentExcerpt? {
         let suffix = URL(fileURLWithPath: path).pathExtension.lowercased()
         guard plainExtensions.contains(suffix) else { return nil }
-        if let cached = cache.object(forKey: "\(path)|\(location ?? "")|\(snippet.prefix(60))" as NSString) { return cached.value }
+        let cacheKey = "\(path)|\(location ?? "")|\(snippet.prefix(60))" as NSString
+        if let cached = cache.object(forKey: cacheKey) { return cached.value }
         let result = await Task.detached(priority: .utility) { () -> DocumentExcerpt? in
             let offset = location.flatMap(characterOffset) ?? 0
             // Read only as far as the passage needs: offsets count characters, a character is at most 4 bytes.
@@ -62,13 +63,18 @@ struct DocumentExcerpt: Sendable, Equatable {
             }
             return DocumentExcerpt(lines: lines, monospaced: monospaced, headings: [])
         }.value
-        if let result { cache.setObject(Box(result), forKey: "\(path)|\(location ?? "")|\(snippet.prefix(60))" as NSString) }
+        cache.setObject(Box(result), forKey: cacheKey)
         return result
     }
 
     /// The excerpt if it has already been read, without waiting.
     static func cached(path: String, location: String?, snippet: String) -> DocumentExcerpt? {
         cache.object(forKey: "\(path)|\(location ?? "")|\(snippet.prefix(60))" as NSString)?.value
+    }
+
+    /// True when the excerpt lookup (hit or miss) is already cached.
+    static func isCached(path: String, location: String?, snippet: String) -> Bool {
+        cache.object(forKey: "\(path)|\(location ?? "")|\(snippet.prefix(60))" as NSString) != nil
     }
 
     /// "Character 2296" or "Page 2, character 40" → 2295 (zero-based).
@@ -100,10 +106,10 @@ struct DocumentExcerpt: Sendable, Equatable {
     }
 
     private final class Box: NSObject {
-        let value: DocumentExcerpt
-        init(_ value: DocumentExcerpt) { self.value = value }
+        let value: DocumentExcerpt?
+        init(_ value: DocumentExcerpt?) { self.value = value }
     }
-    nonisolated(unsafe) private static let cache: NSCache<NSString, Box> = { let cache = NSCache<NSString, Box>(); cache.countLimit = 200; return cache }()
+    nonisolated(unsafe) private static let cache: NSCache<NSString, Box> = { let cache = NSCache<NSString, Box>(); cache.countLimit = 250; return cache }()
 }
 
 /// A PDF match shown as its real page, cropped around the matching passage, with the query's words marked.
@@ -111,30 +117,29 @@ struct PDFPassageCover: View {
     let item: SearchItem
     let page: Int
     let terms: [String]
+    /// How much of the page's width the crop shows: tight on small cards so text stays legible, wider on large ones.
+    var widthFraction: CGFloat = 0.55
+    /// Pixel width to rasterize at (480 for grid cards, 900 for large preview covers).
+    var pixelWidth: CGFloat = 480
     @State private var image: NSImage?
     @State private var failed = false
 
-    /// How much of the page's width the crop shows: tight on small cards so text stays legible, wider on large ones.
-    /// Measured before the first render, so a large cover isn't drawn once at the small crop and again.
-    @State private var widthFraction: CGFloat?
-
     var body: some View {
+        let key = Self.cacheKey(path: item.path, page: page, terms: terms, snippet: item.snippet, widthFraction: widthFraction, pixelWidth: pixelWidth)
+        let shown = image ?? Self.cache.object(forKey: key)
         ZStack(alignment: .topLeading) {
             Color.white
-            GeometryReader { proxy in
-                Color.clear.onAppear { widthFraction = proxy.size.width > 480 ? 0.85 : 0.55 }
-                    .onChange(of: proxy.size.width > 480) { _, large in widthFraction = large ? 0.85 : 0.55 }
-            }
-            if let image {
-                Image(nsImage: image).resizable().scaledToFill()
+            if let shown {
+                Image(nsImage: shown).resizable().scaledToFill()
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     .clipped()
+                    .allowsHitTesting(false)
             } else if failed {
                 DocumentPage(item: item, terms: terms)
             } else {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            if image != nil {
+            if shown != nil {
                 HStack(spacing: 6) {
                     Text("PDF").font(.system(size: 10.5, weight: .bold)).foregroundStyle(.white)
                         .padding(.horizontal, 7).frame(height: 18)
@@ -142,24 +147,46 @@ struct PDFPassageCover: View {
                     Text("Page \(page)").font(.system(size: 11, weight: .semibold))
                 }
                 .padding(.leading, 6).padding(.trailing, 9).frame(height: 26)
-                .background(.regularMaterial, in: Capsule())
+                .background(Color(nsColor: .windowBackgroundColor).opacity(0.92), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.10)))
                 .padding(10)
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("PDF, page \(page), matching passage: \(SearchTerms.readable(item.snippet))")
-        .task(id: "\(item.path):\(page):\(terms):\(item.snippet.prefix(40)):\(widthFraction ?? 0)") {
-            guard let widthFraction else { return }
-            image = await Self.render(path: item.path, page: page, terms: terms, snippet: item.snippet, widthFraction: widthFraction)
-            failed = image == nil
+        .accessibilityLabel("PDF, page \(page)")
+        .task(id: key as String) {
+            if let hit = Self.cache.object(forKey: key) {
+                image = hit
+                failed = false
+                return
+            }
+            let rendered = await Self.render(path: item.path, page: page, terms: terms, snippet: item.snippet, widthFraction: widthFraction, pixelWidth: pixelWidth)
+            guard !Task.isCancelled else { return }
+            image = rendered
+            failed = rendered == nil
         }
     }
 
+    private static func cacheKey(path: String, page number: Int, terms: [String], snippet: String, widthFraction: CGFloat, pixelWidth: CGFloat) -> NSString {
+        "\(path)|\(number)|\(terms)|\(snippet.prefix(40))|\(widthFraction)|\(Int(pixelWidth))" as NSString
+    }
+
+    private static let renderGate = AsyncConcurrencyGate(limit: 3)
+
     /// The page at card resolution, cropped to a 16:10 band centred on the marked words, or on the passage's
     /// opening words when no query word is printed on the page.
-    private static func render(path: String, page number: Int, terms: [String], snippet: String, widthFraction: CGFloat) async -> NSImage? {
-        let key = "\(path)|\(number)|\(terms)|\(snippet.prefix(40))|\(widthFraction)" as NSString
+    private static func render(path: String, page number: Int, terms: [String], snippet: String, widthFraction: CGFloat, pixelWidth targetWidth: CGFloat) async -> NSImage? {
+        let key = cacheKey(path: path, page: number, terms: terms, snippet: snippet, widthFraction: widthFraction, pixelWidth: targetWidth)
         if let cached = cache.object(forKey: key) { return cached }
+        await renderGate.acquire()
+        if Task.isCancelled {
+            await renderGate.release()
+            return nil
+        }
+        if let cached = cache.object(forKey: key) {
+            await renderGate.release()
+            return cached
+        }
         let image = await Task.detached(priority: .utility) { () -> CGImage? in
             guard let document = PDFDocument(url: URL(fileURLWithPath: path)), !document.isLocked,
                   let page = document.page(at: number - 1) else { return nil }
@@ -183,7 +210,7 @@ struct PDFPassageCover: View {
             var top = focus.map { $0.midY + height / 2 } ?? (bounds.maxY - bounds.height * 0.04)
             top = min(bounds.maxY, max(bounds.minY + height, top))
             let band = CGRect(x: left, y: top - height, width: width, height: height)
-            let scale = 900 / band.width
+            let scale = targetWidth / band.width
             let pixelWidth = Int(band.width * scale), pixelHeight = Int(band.height * scale)
             guard pixelWidth > 0, pixelHeight > 0,
                   let context = CGContext(data: nil, width: pixelWidth, height: pixelHeight, bitsPerComponent: 8, bytesPerRow: 0,
@@ -199,13 +226,14 @@ struct PDFPassageCover: View {
             for rect in marks { context.fill(rect.insetBy(dx: -1.5, dy: -1)) }
             return context.makeImage()
         }.value
+        await renderGate.release()
         guard let image else { return nil }
         let result = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
         cache.setObject(result, forKey: key, cost: image.width * image.height * 4)
         return result
     }
 
-    nonisolated(unsafe) private static let cache: NSCache<NSString, NSImage> = { let cache = NSCache<NSString, NSImage>(); cache.totalCostLimit = 48 * 1024 * 1024; return cache }()
+    nonisolated(unsafe) private static let cache: NSCache<NSString, NSImage> = { let cache = NSCache<NSString, NSImage>(); cache.totalCostLimit = 96 * 1024 * 1024; return cache }()
 }
 
 // MARK: Reading the whole document
@@ -410,10 +438,17 @@ struct DocumentReader: View {
                 .modifier(Selectable(enabled: selectable))
             }
             .scrollIndicators(.visible)
-            // Lines fade at the edges instead of being sliced.
-            .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.07),
-                                         .init(color: .black, location: 0.93), .init(color: .clear, location: 1)],
-                                 startPoint: .top, endPoint: .bottom))
+            // Cheap alpha-blended edge fades instead of an offscreen .mask() render pass.
+            .overlay(alignment: .top) {
+                LinearGradient(colors: [Color(red: 0.995, green: 0.993, blue: 0.985), Color(red: 0.995, green: 0.993, blue: 0.985).opacity(0)],
+                               startPoint: .top, endPoint: .bottom)
+                    .frame(height: 18).allowsHitTesting(false)
+            }
+            .overlay(alignment: .bottom) {
+                LinearGradient(colors: [Color(red: 0.995, green: 0.993, blue: 0.985).opacity(0), Color(red: 0.995, green: 0.993, blue: 0.985)],
+                               startPoint: .top, endPoint: .bottom)
+                    .frame(height: 18).allowsHitTesting(false)
+            }
             .task(id: document.passage) {
                 // The passage in the middle of the view, with the file around it, then the reader fades in. The stack
                 // is lazy: it only knows the heights of lines it has drawn, so in a long file the first jump to a
@@ -682,11 +717,12 @@ final class ZoomingImageView: NSScrollView {
         // Decoding a large photo takes a moment: off the main thread.
         Task.detached(priority: .userInitiated) { [weak self] in
             let image = UncheckedBox(NSImage(contentsOfFile: path))
+            let target = self
             await MainActor.run {
-                guard let self, self.loadedPath == path, let image = image.value else { return }
-                self.imageView.image = image
-                self.needsLayout = true
-                self.onLoad()
+                guard let target, target.loadedPath == path, let image = image.value else { return }
+                target.imageView.image = image
+                target.needsLayout = true
+                target.onLoad()
             }
         }
     }

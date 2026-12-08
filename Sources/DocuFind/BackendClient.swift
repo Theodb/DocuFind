@@ -1,6 +1,6 @@
 import Foundation
 
-struct SearchItem: Codable, Identifiable, Sendable {
+struct SearchItem: Codable, Identifiable, Equatable, Sendable {
     let id: String
     let path: String
     let title: String

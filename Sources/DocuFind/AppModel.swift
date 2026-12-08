@@ -163,7 +163,7 @@ final class AppModel: ObservableObject {
         message = "Loading the search model…"
         defer {
             modelLoading = false
-            if message == "Loading the search model…" || message.hasPrefix("Optimizing the search model") { message = previous }
+            if message == "Loading the search model…" || message.hasPrefix("Loading the search model") { message = previous }
         }
         _ = try? await client.request("search", ["text": "warm up", "kind": "all", "limit": 1])
     }
@@ -295,7 +295,9 @@ final class AppModel: ObservableObject {
             if let text = args["text"] as? String {
                 let shown = results
                 Task { [weak self] in
-                    guard let self else { return }
+                    // Brief pause so a rapid follow-up search isn't competing with background snippet refinement.
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    guard let self, generation == self.searchGeneration, self.results.map(\.id) == shown.map(\.id) else { return }
                     let better = await self.refinedSnippets(for: shown, query: text)
                     // Only if the same results are still on screen.
                     guard generation == self.searchGeneration, self.results.map(\.id) == shown.map(\.id) else { return }
@@ -345,19 +347,12 @@ final class AppModel: ObservableObject {
         hasSearched = false
     }
 
-    /// The most recently modified indexed files, for the search home page.
+    /// The most recently modified indexed files, sorted directly in SQLite (no 2,000-file disk stat loop).
     func loadRecent() async {
-        // An emptied index (its folders removed) leaves nothing recent to show.
-        if indexedCount == 0 { recent = [] }
+        if indexedCount == 0 { recent = []; return }
         guard connected, indexedCount > 0,
-              let response = try? await client.request("items", ["offset": 0, "limit": 2000]) else { return }
-        let items = BackendClient.items(in: response)
-        recent = await Task.detached(priority: .utility) {
-            Array(items.compactMap { item -> (SearchItem, Date)? in
-                guard let date = (try? FileManager.default.attributesOfItem(atPath: item.path))?[.modificationDate] as? Date else { return nil }
-                return (item, date)
-            }.sorted { $0.1 > $1.1 }.prefix(8).map(\.0))
-        }.value
+              let response = try? await client.request("items", ["offset": 0, "limit": 8, "sort": "recent"]) else { return }
+        recent = BackendClient.items(in: response)
     }
 
     func quickSearch(text: String) async throws -> [SearchItem] {

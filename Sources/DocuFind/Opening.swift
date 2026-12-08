@@ -13,6 +13,53 @@ enum FileOpener {
             NSWorkspace.shared.open(url)
         }
     }
+
+    /// Reveals a file in Finder reliably across macOS versions, floating panels, and TCC states.
+    static func reveal(_ path: String) {
+        let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+        // 1. selectFile returns a Bool (unlike activateFileViewerSelecting which fails silently).
+        if NSWorkspace.shared.selectFile(standardized, inFileViewerRootedAtPath: "") {
+            activateFinder()
+            return
+        }
+        // 2. Fallback to `/usr/bin/open -R`, which delegates directly to LaunchServices/Finder.
+        if runOpenReveal(standardized) {
+            activateFinder()
+            return
+        }
+        // 3. Last resort: activateFileViewerSelecting, or open the nearest existing parent folder if the file moved.
+        let url = URL(fileURLWithPath: standardized)
+        if FileManager.default.fileExists(atPath: standardized) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+            activateFinder()
+            return
+        }
+        var parent = url.deletingLastPathComponent()
+        while parent.path.count > 1 && !FileManager.default.fileExists(atPath: parent.path) {
+            parent = parent.deletingLastPathComponent()
+        }
+        NSWorkspace.shared.open(parent)
+        activateFinder()
+    }
+
+    private static func activateFinder() {
+        NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first?.activate(options: [.activateAllWindows])
+    }
+
+    private static func runOpenReveal(_ path: String) -> Bool {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        task.arguments = ["-R", path]
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        do {
+            try task.run()
+            task.waitUntilExit()
+            return task.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
 }
 
 // MARK: - PDF pages
@@ -135,7 +182,7 @@ final class PDFViewerWindow: NSWindowController, NSWindowDelegate {
         window.setFrameAutosaveName("DocuFind PDF Viewer")
         let host = NSHostingView(rootView: PDFViewerBar(page: page, count: document.pageCount,
                                                         onPreview: { NSWorkspace.shared.open(url) },
-                                                        onReveal: { NSWorkspace.shared.activateFileViewerSelecting([url]) }))
+                                                        onReveal: { FileOpener.reveal(url.path) }))
         let stack = NSStackView(views: [host, view])
         stack.orientation = .vertical
         stack.spacing = 0

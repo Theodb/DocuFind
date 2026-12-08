@@ -39,79 +39,86 @@ struct CoverPalette: Hashable, Sendable {
     }
 }
 
-/// Renders and caches painted covers. Rendering happens off the actor so
-/// several covers can be painted at once; identical requests share one task.
+/// Renders and caches painted covers in two crisp shared resolution tiers (card & large) with bounded
+/// concurrency so covers look razor-sharp while scrolling never starves the main thread or misses cache on resize.
 actor PaintedCoverCache {
     static let shared = PaintedCoverCache()
 
     private final class Entry { let image: CGImage; init(_ image: CGImage) { self.image = image } }
-    /// Read synchronously by views, so a cover scrolling back into view shows at once (NSCache is thread-safe).
-    nonisolated func cached(key: String, palette: CoverPalette, pixelWidth: Int, pixelHeight: Int) -> CGImage? {
-        cache.object(forKey: "\(key)|\(palette.hashValue)|\(pixelWidth)x\(pixelHeight)" as NSString)?.image
+    private static func dimensions(large: Bool) -> (Int, Int) { large ? (960, 600) : (480, 300) }
+
+    /// Read synchronously by views, so a cover scrolling back into view shows on frame 0 (NSCache is thread-safe).
+    nonisolated func cached(key: String, palette: CoverPalette, large: Bool = false) -> CGImage? {
+        cache.object(forKey: "\(key)|\(palette.hashValue)|\(large ? "L" : "S")" as NSString)?.image
     }
 
     private nonisolated(unsafe) let cache: NSCache<NSString, Entry> = {
         let cache = NSCache<NSString, Entry>()
-        cache.totalCostLimit = 64 * 1024 * 1024
+        cache.totalCostLimit = 96 * 1024 * 1024
         return cache
     }()
     private var inFlight: [String: Task<CGImage?, Never>] = [:]
+    private let gate = AsyncConcurrencyGate(limit: 4)
 
-    /// `key` identifies the artwork (its seed and angle); size is in device pixels.
-    func image(key: String, palette: CoverPalette, pixelWidth: Int, pixelHeight: Int) async -> CGImage? {
-        guard pixelWidth > 0, pixelHeight > 0 else { return nil }
-        let id = "\(key)|\(palette.hashValue)|\(pixelWidth)x\(pixelHeight)"
+    /// `key` identifies the artwork (its seed and angle).
+    func image(key: String, palette: CoverPalette, large: Bool = false) async -> CGImage? {
+        let id = "\(key)|\(palette.hashValue)|\(large ? "L" : "S")"
         if let entry = cache.object(forKey: id as NSString) { return entry.image }
         if let task = inFlight[id] { return await task.value }
-        let task = Task.detached(priority: .utility) {
-            PaintedCoverRenderer.render(key: key, palette: palette, width: pixelWidth, height: pixelHeight)
+        let (width, height) = Self.dimensions(large: large)
+        let gate = self.gate
+        let task = Task.detached(priority: .utility) { () -> CGImage? in
+            await gate.acquire()
+            let rendered = PaintedCoverRenderer.render(key: key, palette: palette, width: width, height: height)
+            await gate.release()
+            return rendered
         }
         inFlight[id] = task
         let image = await task.value
         inFlight[id] = nil
-        if let image { cache.setObject(Entry(image), forKey: id as NSString, cost: pixelWidth * pixelHeight * 4) }
+        if let image { cache.setObject(Entry(image), forKey: id as NSString, cost: width * height * 4) }
         return image
     }
 }
 
 /// A painted cover that fills its frame. Shows a soft gradient of the palette
-/// until the speckled painting is ready, then fades it in.
+/// until the speckled painting is ready, with zero GeometryReader overhead during scroll.
 struct PaintedCoverView: View {
     let key: String
     let palette: CoverPalette
-    @Environment(\.displayScale) private var displayScale
+    var large = false
     @State private var image: CGImage?
 
-    private struct RenderID: Hashable { let key: String; let palette: CoverPalette; let width: Int; let height: Int }
+    private struct RenderID: Hashable { let key: String; let palette: CoverPalette; let large: Bool }
 
     var body: some View {
-        GeometryReader { proxy in
-            let width = Int((proxy.size.width * displayScale).rounded())
-            let height = Int((proxy.size.height * displayScale).rounded())
-            ZStack {
-                LinearGradient(colors: palette.colors.map { Color(.sRGB, red: Double($0.x), green: Double($0.y), blue: Double($0.z)) },
-                               startPoint: .bottomLeading, endPoint: .topTrailing)
-                if let image {
-                    Image(decorative: image, scale: displayScale)
-                        .resizable().scaledToFill()
-                        .frame(width: proxy.size.width, height: proxy.size.height)
-                        .transition(.opacity)
+        let shown = image ?? PaintedCoverCache.shared.cached(key: key, palette: palette, large: large)
+        Color.clear
+            .overlay {
+                if let shown {
+                    Image(decorative: shown, scale: 2)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    LinearGradient(colors: palette.colors.map { Color(.sRGB, red: Double($0.x), green: Double($0.y), blue: Double($0.z)) },
+                                   startPoint: .bottomLeading, endPoint: .topTrailing)
                 }
             }
-            .frame(width: proxy.size.width, height: proxy.size.height)
             .clipped()
-            .task(id: RenderID(key: key, palette: palette, width: width, height: height)) {
-                // Already painted (a card scrolling back into view): shown at once, without a fade.
-                if let known = PaintedCoverCache.shared.cached(key: key, palette: palette, pixelWidth: width, pixelHeight: height) {
+            .contentShape(Rectangle())
+            // Decorative background only: scaledToFill() extends past visual clip bounds in SwiftUI, so
+            // disabling hit-testing ensures painted covers never swallow clicks on neighboring controls.
+            .allowsHitTesting(false)
+            .task(id: RenderID(key: key, palette: palette, large: large)) {
+                if let known = PaintedCoverCache.shared.cached(key: key, palette: palette, large: large) {
                     image = known
                     return
                 }
-                let rendered = await PaintedCoverCache.shared.image(key: key, palette: palette, pixelWidth: width, pixelHeight: height)
+                let rendered = await PaintedCoverCache.shared.image(key: key, palette: palette, large: large)
                 guard !Task.isCancelled, let rendered else { return }
-                withAnimation(.easeOut(duration: 0.25)) { image = rendered }
+                image = rendered
             }
-        }
-        .accessibilityHidden(true)
+            .accessibilityHidden(true)
     }
 }
 

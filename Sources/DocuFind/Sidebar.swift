@@ -14,27 +14,20 @@ struct MagniSidebar: View {
             VStack(spacing: 4) {
                 ForEach(Destination.allCases) { page in row(page) }
             }
+            .animation(.snappy(duration: 0.18), value: destination)
             .padding(.top, 10)
             Spacer(minLength: 16)
             libraryCard
             privacyPill.padding(.top, 10)
         }
-        .padding(12)
-        .background {
-            // The panel floats inside the window, like macOS 26 sidebars, with no outline or shadow.
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(.clear)
-                .background(MagniGlassSurface(radius: 24, material: .sidebar))
-                .padding(8)
-                // Reach up behind the window buttons, like macOS 26 sidebars.
-                .ignoresSafeArea(.container, edges: .top)
-        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 12)
     }
 
     private func row(_ page: Destination) -> some View {
         let selected = destination == page
         return Button {
-            withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) { destination = page }
+            destination = page
         } label: {
             HStack(spacing: 11) {
                 ZStack {

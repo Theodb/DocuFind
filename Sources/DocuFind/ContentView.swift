@@ -61,18 +61,22 @@ struct DocuFindView: View {
                 .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 280)
         } detail: {
             VStack(spacing: 0) {
-                Group {
-                    switch destination ?? .search {
-                    case .search: searchPage
-                    case .library: libraryPage
-                    case .settings: settingsPage
-                    case .about: AboutPage()
-                    }
+                // Keep SearchExperience mounted across tab switches so returning to Search is 0ms instant
+                // with preserved scroll position, thumbnails, and keyboard focus.
+                let active = destination ?? .search
+                ZStack {
+                    searchPage
+                        .opacity(active == .search ? 1 : 0)
+                        .allowsHitTesting(active == .search)
+                        .accessibilityHidden(active != .search)
+                    if active == .library { libraryPage }
+                    else if active == .settings { settingsPage }
+                    else if active == .about { AboutPage() }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 if let error = model.error { errorNotice(error) }
                 statusBar
             }
-            .background(Color(nsColor: .windowBackgroundColor).opacity(reduceTransparency || destination == .search ? 1 : 0.24))
+            .background(Color(nsColor: .windowBackgroundColor))
             .navigationTitle(destination?.rawValue ?? "Search")
             .toolbarBackground(.hidden, for: .windowToolbar)
             .toolbar {
@@ -85,8 +89,6 @@ struct DocuFindView: View {
                 }
             }
         }
-        .background(MagniGlassSurface(radius: 0, material: .underWindowBackground).ignoresSafeArea())
-        .background(MagniWindowBackdrop())
         .tint(.accentColor)
         .overlay {
             // The animated logo is reserved for launch: connecting, then loading the model.
@@ -114,7 +116,7 @@ struct DocuFindView: View {
     }
 
     private var searchPage: some View {
-        SearchExperience(model: model, focus: $searchFocused, onSetUpLibrary: { destination = .library })
+        SearchExperience(model: model, focus: $searchFocused, isActive: (destination ?? .search) == .search, onSetUpLibrary: { destination = .library })
     }
 
     private var libraryPage: some View {
@@ -169,7 +171,7 @@ struct DocuFindView: View {
                     }
                 }
             }
-            SettingsNote("The search model (about 3.3 GB) downloads once, during setup. Indexing a large library can take time; completed files are reused. Your file content stays on your Mac.")
+            SettingsNote("The search model (about 2.6 GB) downloads once, during setup, with no compilation wait. Indexing a large library can take time; completed files are reused. Your file content stays on your Mac.")
         }
     }
 
@@ -299,7 +301,7 @@ struct DocuFindView: View {
         SettingsPage(title: "Settings", subtitle: "Everything you need for private, on-device search.") {
             SettingsSection("Search Engine") {
                 SettingsSurface {
-                    SettingsRow("BidirLM Omni", detail: "Text, photos and recordings, processed on this Mac's Neural Engine.", symbol: "cpu", symbolColor: .blue) {
+                    SettingsRow("BidirLM Omni", detail: "Text, photos and recordings, accelerated natively on Apple Silicon GPU (MLX).", symbol: "cpu", symbolColor: .blue) {
                         if model.dependenciesReady {
                             Label("Installed", systemImage: "checkmark.circle.fill")
                                 .font(.system(size: 11, weight: .medium)).foregroundStyle(.green)
@@ -400,8 +402,12 @@ struct DocuFindView: View {
             HStack(spacing: 7) {
                 if working { ProgressView().controlSize(.mini).scaleEffect(0.8) }
                 else { Circle().fill(model.connected && model.dependenciesReady ? Color.green : Color.secondary.opacity(0.5)).frame(width: 5, height: 5) }
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    Text(statusLine(at: context.date)).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+                if model.modelLoading {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text(statusLine(at: context.date)).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                } else {
+                    Text(working ? model.message : status).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 8)
                 if model.indexing {
@@ -424,16 +430,55 @@ struct DocuFindView: View {
     }
 }
 
-/// Photo thumbnails, decoded off the main thread and kept decoded. Decodes run in parallel (they used to queue
-/// one behind another inside an actor), and small ones use the photo's embedded preview when it has one.
+/// Caps concurrent background CPU/IO work (image decodes, PDF renders) so fast scrolling never starves UI frames.
+actor AsyncConcurrencyGate {
+    private var available: Int
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(limit: Int) { self.available = max(1, limit) }
+
+    func acquire() async {
+        if available > 0 {
+            available -= 1
+            return
+        }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        if !waiters.isEmpty {
+            waiters.removeFirst().resume()
+        } else {
+            available += 1
+        }
+    }
+}
+
+/// Photo thumbnails, decoded off the main thread with bounded concurrency and kept decoded.
+/// Small sizes use the photo's embedded preview when it has one.
 final class ThumbnailCache: @unchecked Sendable {
     static let shared = ThumbnailCache()
-    private let cache: NSCache<NSString, CGImage> = { let cache = NSCache<NSString, CGImage>(); cache.totalCostLimit = 96 * 1024 * 1024; return cache }()
+    private let cache: NSCache<NSString, CGImage> = { let cache = NSCache<NSString, CGImage>(); cache.totalCostLimit = 160 * 1024 * 1024; return cache }()
+    private let gate = AsyncConcurrencyGate(limit: 4)
+
+    /// Synchronous memory-cache lookup so scrolling or switching Spotlight shows cached photos on frame 0.
+    func cached(path: String, maxPixels: Int) -> CGImage? {
+        cache.object(forKey: "\(path):\(maxPixels)" as NSString)
+    }
 
     func image(path: String, maxPixels: Int) async -> CGImage? {
         let key = "\(path):\(maxPixels)" as NSString
         if let image = cache.object(forKey: key) { return image }
-        let decoded = await Task.detached(priority: .userInitiated) { () -> CGImage? in
+        await gate.acquire()
+        if Task.isCancelled {
+            await gate.release()
+            return nil
+        }
+        if let image = cache.object(forKey: key) {
+            await gate.release()
+            return image
+        }
+        let decoded = await Task.detached(priority: .utility) { () -> CGImage? in
             guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) else { return nil }
             // Small sizes (icons, dots) are served by the embedded preview in about a millisecond; large covers
             // decode the photo itself, since embedded previews are often too small for them.
@@ -442,6 +487,7 @@ final class ThumbnailCache: @unchecked Sendable {
                                                                    kCGImageSourceCreateThumbnailWithTransform: true,
                                                                    kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
         }.value
+        await gate.release()
         if let decoded { cache.setObject(decoded, forKey: key, cost: decoded.bytesPerRow * decoded.height) }
         return decoded
     }

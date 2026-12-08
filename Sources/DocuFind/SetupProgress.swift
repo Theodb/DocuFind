@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// The parts of setup, each with its own bar: the runtime's packages, the search model's download, then its
-/// one-time preparation for this Mac's Neural Engine.
+/// The parts of setup, each with its own bar: the fast uv MLX runtime and the search model download.
+/// MLX loads weights directly via mmap with zero compilation, so setup finishes as soon as the download completes.
 struct SetupProgressView: View {
     @ObservedObject var model: AppModel
 
@@ -9,27 +9,9 @@ struct SetupProgressView: View {
         VStack(alignment: .leading, spacing: 14) {
             row(title: "Runtime", icon: "arrow.down.circle", done: model.dependenciesReady, fraction: model.runtimeProgress ?? 0,
                 detail: model.dependenciesReady ? "Installed" : (model.runtimeStep.isEmpty ? "Waiting to start…" : model.runtimeStep))
-            row(title: "Search model", icon: "arrow.down.circle", done: model.modelDownloaded, fraction: model.modelDownload?.fraction ?? 0,
-                detail: model.modelDownloaded ? "Downloaded" : model.modelDownload?.detail() ?? "Starts in a moment…")
-            // Redrawn twice a second: the bar fills within each step from the pace the backend reported.
-            TimelineView(.periodic(from: .now, by: 0.5)) { context in
-                row(title: "Optimizing for your Mac's chip", icon: "cpu", done: model.modelPrepared,
-                    fraction: model.modelPreparation?.fraction(at: context.date) ?? 0, detail: preparationDetail)
-            }
-        }
-    }
-
-    /// In plain words, one message per part as the backend reports it ("text", "photos", "recordings", "checking it").
-    private var preparationDetail: String {
-        if model.modelPrepared { return "Ready" }
-        guard model.modelDownloaded else { return "After the download" }
-        guard model.modelPreparation != nil else { return "Starts in a moment…" }
-        switch model.modelPreparationPart {
-        case "text": return "Now: document search. A few minutes in all, only this once."
-        case "photos": return "Now: photo search, for the Neural Engine in your Mac's chip."
-        case "recordings": return "Now: recording search, almost there."
-        case "checking it": return "Last: checking results match the original model."
-        default: return "Tuning the search model for the Neural Engine in your Mac's chip."
+            row(title: "Search model", icon: "arrow.down.circle", done: model.modelDownloaded && model.modelPrepared,
+                fraction: model.modelDownload?.fraction ?? 0,
+                detail: (model.modelDownloaded && model.modelPrepared) ? "Ready" : model.modelDownload?.detail() ?? "Starts in a moment…")
         }
     }
 
