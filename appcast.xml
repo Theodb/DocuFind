@@ -4,12 +4,12 @@
         <title>DocuFind</title>
         <language>en</language>
         <item>
-            <title>DocuFind 0.2.1</title>
-            <pubDate>Tue, 08 Dec 2026 12:10:06 GMT</pubDate>
-            <sparkle:version>13</sparkle:version>
-            <sparkle:shortVersionString>0.2.1</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/Theodb/DocuFind/releases/download/v0.2.1/DocuFind-0.2.1.dmg" length="9289720" type="application/octet-stream" sparkle:edSignature="1m3ZEJ7fu5Ymr6auVqcl2bOdaKybl63TAW8IIPm147RMKfkPNIYFgbXJlFKgyZFNh+SgYbh6e6Rk1EfyjB6bDg=="/>
+            <title>DocuFind 0.2.0</title>
+            <pubDate>Tue, 08 Dec 2026 12:18:08 GMT</pubDate>
+            <sparkle:version>14</sparkle:version>
+            <sparkle:shortVersionString>0.2.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/Theodb/DocuFind/releases/download/v0.2.0/DocuFind-0.2.0.dmg" length="9296396" type="application/octet-stream" sparkle:edSignature="frIzzBFVU+2pyET0FDr0S0ma0my+TZXVTx7StO1xjDn0d5U9vebu50sxIWbddE7naxjhiECSWlA9lzLkjtBADg=="/>
         </item>
         <item>
             <title>DocuFind 0.2.0</title>
