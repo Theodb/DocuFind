@@ -17,7 +17,7 @@ extension AppModel {
         // Resume where the last session stopped, so files moved or deleted while DocuFind was closed are caught.
         let saved = UserDefaults.standard.object(forKey: Self.watcherPositionKey) as? NSNumber
         watcher = FileWatcher(paths: folders, quiet: Self.liveQuiet,
-                              ignoring: [dataDirectory.resolvingSymlinksInPath().path, dataDirectory.path, home + "/Library"],
+                              ignoring: [dataDirectory.resolvingSymlinksInPath().path, dataDirectory.path, home + "/Library"] + skippedFolders,
                               since: saved.map { FSEventStreamEventId($0.uint64Value) },
                               onChange: { [weak self] paths in Task { @MainActor in self?.filesChanged(paths) } },
                               onReported: { id in
@@ -43,10 +43,14 @@ extension AppModel {
         liveTask = Task { [weak self] in
             guard let self else { return }
             self.liveUpdating = true
+            self.liveStopRequested = false
+            self.liveUpdateDetail = "Updating the files that changed…"
             defer {
                 self.liveUpdating = false
+                self.liveUpdateDetail = nil
                 self.liveTask = nil
-                self.runPendingUpdates()
+                if !self.liveStopRequested { self.runPendingUpdates() }
+                self.liveStopRequested = false
             }
             do {
                 let response = try await self.client.request("index_paths", ["paths": paths])
@@ -54,10 +58,11 @@ extension AppModel {
                 let changed = (response["processed"] as? Int ?? 0) + ((response["deletedPaths"] as? [Any])?.count ?? 0)
                 if changed > 0 { await self.loadRecent() }
             } catch {
-                // Busy (a full update started), or the worker failed: try these again, after a pause, so a worker
-                // that keeps failing isn't sent the same request in a tight loop.
-                self.livePending.formUnion(paths)
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                // Busy (a full update started), or the worker failed: try these again, after a pause, unless the user stopped it.
+                if !self.liveStopRequested {
+                    self.livePending.formUnion(paths)
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                }
             }
         }
     }
@@ -73,7 +78,11 @@ extension AppModel {
             holdingLiveUpdates = false
             runPendingUpdates()
         }
-        if let liveTask { await liveTask.value }
+        if let liveTask {
+            liveStopRequested = true
+            _ = try? await client.request("cancel")
+            await liveTask.value
+        }
         await change()
     }
 
@@ -132,6 +141,7 @@ extension AppModel {
             do { applyStatus(try await client.request("configure", configureArguments)) }
             catch { self.error = error.localizedDescription }
         }
+        restartWatching()
         if wasIndexing { await index() }
     }
 
@@ -154,6 +164,7 @@ extension AppModel {
             do { applyStatus(try await client.request("configure", configureArguments)) }
             catch { self.error = error.localizedDescription }
         }
+        restartWatching()
     }
 }
 
@@ -169,6 +180,7 @@ extension AppModel {
             do { applyStatus(try await client.request("configure", configureArguments)) }
             catch { self.error = error.localizedDescription }
         }
+        restartWatching()
         await loadRecent()
     }
 }

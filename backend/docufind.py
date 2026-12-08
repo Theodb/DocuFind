@@ -90,11 +90,14 @@ def normalized(vector: Iterable[float]) -> list[float]:
 
 
 def within(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
+    p = os.fspath(path)
+    r = os.fspath(root)
+    if p == r:
         return True
-    except ValueError:
-        return False
+    if r == "/":
+        return p.startswith("/")
+    r = r.rstrip("/")
+    return p.startswith(r + "/")
 
 
 def missing_dependencies() -> list[str]:
@@ -273,6 +276,11 @@ class MLXEncoder:
             vectors = normalized_rows(result, len(inputs))
         except UserError:
             raise
+        except ValueError as exc:
+            msg = str(exc)
+            if "too short" in msg.lower() or "too long and thin" in msg.lower():
+                raise UserError(msg) from exc
+            raise ModelError(f"The search model failed on Apple Silicon GPU (MLX): {exc}") from exc
         except Exception as exc:
             raise ModelError(f"The search model failed on Apple Silicon GPU (MLX): {exc}") from exc
         self._seconds += time.perf_counter() - started
@@ -555,7 +563,10 @@ def extract(path: Path, kind: str) -> Iterator[Chunk]:
         if prepared is not None:
             width, height = prepared["orig_width"], prepared["orig_height"]
             image = Image.frombytes("RGB", (prepared["width"], prepared["height"]), prepared["rgb"])
-            image = omni_mlx.resize_image(image)
+            try:
+                image = omni_mlx.resize_image(image)
+            except ValueError:
+                return
             yield Chunk(image, f"Image · {width} × {height}", "Image", text=prepared["text"])
             return
         # Fallback when running headless/tests without docufind-ocr helper.
@@ -573,14 +584,23 @@ def extract(path: Path, kind: str) -> Iterator[Chunk]:
                 with Image.open(converted) as source:
                     image = ImageOps.exif_transpose(source).convert("RGB")
         width, height = image.size
-        image = omni_mlx.resize_image(image)
+        try:
+            image = omni_mlx.resize_image(image)
+        except ValueError:
+            return
         yield Chunk(image, f"Image · {width} × {height}", "Image", text=recognizer.image_text(path))
     elif kind == "audio":
         with readable_audio(path) as audio:
             sample_rate = audio.samplerate
+            if sample_rate <= 0:
+                return
+            # Whisper log-mel needs >= 160 samples at 16 kHz (10 ms); require >= 20 ms so resampling always yields >= 1 frame.
+            min_samples = max(1, int(math.ceil(sample_rate * 0.02)))
             for start, end in audio_spans(len(audio), sample_rate):
                 audio.seek(start)
                 samples = audio.read(end - start, dtype="float32", always_2d=True).mean(axis=1)
+                if len(samples) < min_samples:
+                    continue
                 location = f"{start / sample_rate:.1f}–{end / sample_rate:.1f} seconds"
                 yield Chunk({"array": samples, "sampling_rate": sample_rate}, f"Audio · {location}", location)
 
@@ -1226,16 +1246,34 @@ class Engine:
     def _query_file_signature(cls, path: Path) -> tuple:
         return cls._stat_signature(path.stat())
 
+    def _excluded_prefixes(self) -> tuple[str, ...]:
+        home_lib = os.path.join(os.path.expanduser("~"), "Library")
+        roots = [
+            os.fspath(self.data_dir),
+            *(os.fspath(skip) for skip in getattr(self, "skipped", ())),
+            home_lib,
+            "/System", "/Library", "/private", "/usr", "/bin", "/sbin", "/dev",
+        ]
+        return tuple(r.rstrip("/") or "/" for r in roots)
+
+    @staticmethod
+    def _matches_prefix(path_str: str, prefixes: tuple[str, ...]) -> bool:
+        for prefix in prefixes:
+            if path_str == prefix or path_str.startswith("/" if prefix == "/" else prefix + "/"):
+                return True
+        return False
+
     def _excluded(self, path: Path) -> bool:
-        if within(path, self.data_dir) or any(within(path, skip) for skip in getattr(self, "skipped", [])):
+        if self._matches_prefix(os.fspath(path), self._excluded_prefixes()):
             return True
-        if any(part in EXCLUDED_DIRECTORIES or part.lower().endswith(PACKAGE_SUFFIXES) for part in path.parts):
-            return True
-        home = Path.home()
-        # Library includes caches, credentials, application internals, and our
-        # own model. Whole-home indexing still covers ordinary personal folders.
-        excluded_roots = [home / "Library", Path("/System"), Path("/Library"), Path("/private"), Path("/usr"), Path("/bin"), Path("/sbin"), Path("/dev")]
-        return any(within(path, root) for root in excluded_roots)
+        return any(part in EXCLUDED_DIRECTORIES or part.lower().endswith(PACKAGE_SUFFIXES) for part in path.parts)
+
+    def _allowed_extensions(self) -> frozenset[str]:
+        allowed = TEXT_EXTENSIONS | IMAGE_EXTENSIONS | AUDIO_EXTENSIONS | {".pdf"}
+        for name, extensions in FILE_TYPES.items():
+            if not self.file_types.get(name, False):
+                allowed = allowed - extensions
+        return allowed
 
     def _skipped_below(self, path: Path) -> bool:
         """Whether a changed path lies outside the folders, or somewhere a full walk would not go."""
@@ -1434,25 +1472,43 @@ class Engine:
             yield from self._walk_tree(root, walk_error)
 
     def _walk_tree(self, root: Path, walk_error: Callable[[OSError], None]) -> Iterator[Path]:
+        prefixes = self._excluded_prefixes()
+        allowed_exts = self._allowed_extensions()
+        machine = self.options["skipMachineFiles"]
+        if self._excluded(root):
+            return
         for directory, folders, files in os.walk(root, followlinks=False, onerror=walk_error):
             self._check_cancel()
-            base = Path(directory)
-            if self._excluded(base):
+            if self._matches_prefix(directory, prefixes):
                 folders[:] = []
                 continue
-            machine = self.options["skipMachineFiles"]
+            base = Path(directory)
             if machine and (base.name.lower() in indexing_rules.FIXTURE_FOLDERS or self._folders.model_folder(base, files)):
                 # A downloaded model or test fixtures: nothing below is written by a person.
                 reason = "test fixtures" if base.name.lower() in indexing_rules.FIXTURE_FOLDERS else "model folders"
-                self.auto_skipped[reason] = self.auto_skipped.get(reason, 0) + sum(1 for name in files if self._readable_type(base / name))
+                self.auto_skipped[reason] = self.auto_skipped.get(reason, 0) + sum(
+                    1 for name in files if not name.startswith(".") and os.path.splitext(name)[1].lower() in allowed_exts
+                )
                 folders[:] = []
                 continue
-            folders[:] = sorted(name for name in folders if name not in EXCLUDED_DIRECTORIES and not name.startswith(".") and not name.lower().endswith(PACKAGE_SUFFIXES) and not (base / name).is_symlink() and not self._excluded(base / name))
+            kept_folders = []
+            for name in folders:
+                if name in EXCLUDED_DIRECTORIES or name.startswith(".") or name.lower().endswith(PACKAGE_SUFFIXES):
+                    continue
+                full = os.path.join(directory, name)
+                if self._matches_prefix(full, prefixes) or os.path.islink(full):
+                    continue
+                kept_folders.append(name)
+            kept_folders.sort()
+            folders[:] = kept_folders
             for name in sorted(files):
-                path = base / name
-                # Extension filtering is pure string work. Avoid an extra
-                # metadata read for every unsupported file in large trees.
-                if name.startswith(".") or not self._readable_type(path) or path.is_symlink():
+                if name.startswith("."):
+                    continue
+                ext = os.path.splitext(name)[1].lower()
+                if ext not in allowed_exts:
+                    continue
+                path = Path(os.path.join(directory, name))
+                if path.is_symlink():
                     continue
                 if machine and indexing_rules.machine_file(name):
                     self.auto_skipped["tokenizer files"] = self.auto_skipped.get("tokenizer files", 0) + 1
@@ -1495,6 +1551,7 @@ class Engine:
         if targets is None:
             self.auto_skipped = {}
             self._folders = indexing_rules.FolderCache()
+        last_scan_report = time.monotonic()
         for path in self._walk(progress, inaccessible if inaccessible is not None else [], targets):
             self._check_cancel()
             try:
@@ -1510,6 +1567,11 @@ class Engine:
             if (known.get(str(path)) != (stat.st_mtime_ns, stat.st_size) or self._needs_text(path, current)
                     or (kind_for(path) in ("image", "text") and str(path) not in images)):
                 likely.add(str(path))
+            now = time.monotonic()
+            if now - last_scan_report >= 0.25:
+                last_scan_report = now
+                progress({"stage": "scanning", "scanned": len(found),
+                          "message": f"Counting files… ({len(found):,} found)"})
         if self.options["importantFirst"]:
             def key(entry):
                 root = next((root for root in self.roots if within(entry[1], root)), entry[1].parent)
@@ -1701,6 +1763,30 @@ class Engine:
                 vectors = encode_chunks(chunks)
             except (Cancelled, ModelError):
                 raise
+            except UserError as exc:
+                # Isolate a single unreadable item in a multi-file batch so the other files still commit.
+                if len(work) == 1:
+                    pending[kind] = []
+                    warn(work[0][0], exc)
+                    return
+                good_work = []
+                good_vectors = []
+                for item in work:
+                    try:
+                        item_vectors = encode_chunks(item[3])
+                    except (Cancelled, ModelError):
+                        raise
+                    except Exception as item_exc:
+                        warn(item[0], item_exc)
+                    else:
+                        good_work.append(item)
+                        good_vectors.extend(item_vectors)
+                work = good_work
+                chunks = [chunk for item in work for chunk in item[3]]
+                vectors = good_vectors
+                if not work:
+                    pending[kind] = []
+                    return
             except Exception as exc:
                 raise ModelError(f"Batch inference failed: {exc}") from exc
             self._check_cancel()

@@ -48,7 +48,7 @@ struct MagniSidebar: View {
                     .font(.system(size: 13.5, weight: selected ? .semibold : .regular))
                     .foregroundStyle(selected ? Color.primary : Color.secondary)
                 Spacer(minLength: 4)
-                if page == .library && model.indexing {
+                if page == .library && (model.indexing || model.liveUpdating) {
                     ProgressView().controlSize(.small)
                 }
             }
@@ -107,9 +107,9 @@ struct MagniSidebar: View {
                         }
                     }
                 }
-                if model.indexing {
+                if model.indexing || model.liveUpdating {
                     VStack(alignment: .leading, spacing: 6) {
-                        if let fraction = model.indexingFraction {
+                        if model.indexing, let fraction = model.indexingFraction {
                             GeometryReader { geometry in
                                 ZStack(alignment: .leading) {
                                     Capsule().fill(Color.primary.opacity(0.08))
@@ -121,7 +121,8 @@ struct MagniSidebar: View {
                         }
                         HStack(alignment: .top, spacing: 7) {
                             ProgressView().controlSize(.mini)
-                            Text(model.indexingSummary).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(3)
+                            Text(model.indexing ? model.indexingSummary : (model.liveUpdateDetail ?? "Updating changed files…"))
+                                .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(3)
                         }
                     }
                 }

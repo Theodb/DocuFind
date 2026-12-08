@@ -29,6 +29,7 @@ final class AppModel: ObservableObject {
     @Published var liveUpdates: Bool { didSet { UserDefaults.standard.set(liveUpdates, forKey: "liveUpdates"); restartWatching() } }
     /// True while changed files are being indexed in the background.
     @Published var liveUpdating = false
+    @Published var liveUpdateDetail: String?
     @Published var python: String
     @Published var indexedCount = 0
     @Published var indexingCompletedFiles = 0
@@ -85,6 +86,7 @@ final class AppModel: ObservableObject {
     var watcher: FileWatcher?
     var livePending = Set<String>()
     var liveTask: Task<Void, Never>?
+    var liveStopRequested = false
     /// Set while a change to folders or options goes to the worker: no update of changed files starts meanwhile.
     var holdingLiveUpdates = false
     let dataDirectory: URL
@@ -230,8 +232,12 @@ final class AppModel: ObservableObject {
 
     func index() async {
         guard connected, !indexing else { return }
-        // Let a background update finish first; the full pass then covers anything left.
-        if let liveTask { await liveTask.value }
+        // Preempt any background live update immediately so the user's explicit index starts right away.
+        if let liveTask {
+            liveStopRequested = true
+            _ = try? await client.request("cancel")
+            await liveTask.value
+        }
         guard !indexing else { return }
         let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Index files for local search")
         defer { ProcessInfo.processInfo.endActivity(activity) }
@@ -266,6 +272,11 @@ final class AppModel: ObservableObject {
 
     func cancel() async {
         if indexing { indexStopRequested = true }
+        if liveUpdating {
+            liveStopRequested = true
+            livePending.removeAll()
+            liveUpdateDetail = "Stopping background update…"
+        }
         _ = try? await client.request("cancel")
         message = "Stopping after the current model operation…"
     }
@@ -557,7 +568,12 @@ final class AppModel: ObservableObject {
             }
         }
         if indexing { queueIndexProgress(event) }
-        else if liveUpdating { return }
+        else if liveUpdating {
+            if !liveStopRequested, let detail = event["message"] as? String, liveUpdateDetail != detail {
+                liveUpdateDetail = detail
+            }
+            if let count = event["indexedCount"] as? Int, indexedCount != count { indexedCount = count }
+        }
         else {
             if let message = event["message"] as? String, self.message != message { self.message = message }
             if let count = event["indexedCount"] as? Int, indexedCount != count { indexedCount = count }
@@ -585,7 +601,7 @@ final class AppModel: ObservableObject {
     }
 
     private func queueIndexProgress(_ event: [String: Any]) {
-        for key in ["processed", "unchanged", "failed", "scanned", "indexMetrics", "indexedCount"] {
+        for key in ["processed", "unchanged", "failed", "scanned", "totalFiles", "filesToProcess", "indexMetrics", "indexedCount"] {
             if let value = event[key] { pendingIndexProgress[key] = value }
         }
         if let value = event["message"] as? String { pendingIndexMessage = value }

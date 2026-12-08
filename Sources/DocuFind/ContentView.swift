@@ -36,18 +36,21 @@ struct DocuFindView: View {
         _destination = State(initialValue: destination)
     }
 
-    private var working: Bool { model.connecting || model.indexing || model.searching || model.installing || model.downloadingModel || model.modelLoading }
+    private var working: Bool { model.connecting || model.indexing || model.liveUpdating || model.searching || model.installing || model.downloadingModel || model.modelLoading }
     /// macOS can drop its Neural Engine copy of the model (cache pressure, a system update); rebuilding it takes
     /// minutes, so a load that reports progress shows how far it has got.
     private func statusLine(at date: Date) -> String {
         guard working else { return status }
-        return model.modelLoadingText(at: date) ?? model.message
+        if let loading = model.modelLoadingText(at: date) { return loading }
+        if model.liveUpdating && !model.indexing { return model.liveUpdateDetail ?? "Updating changed files…" }
+        return model.message
     }
 
     private var status: String {
         if model.installing { return "Installing" }
         if model.downloadingModel { return "Downloading the search model" }
         if model.indexing { return "Indexing" }
+        if model.liveUpdating { return "Updating index" }
         if model.searching { return "Searching" }
         if model.connecting { return "Connecting" }
         if model.modelLoading { return "Loading the search model" }
@@ -201,7 +204,7 @@ struct DocuFindView: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text(model.indexing ? "Indexing your library" : "\(model.indexedCount.formatted()) files indexed").font(.system(size: 17, weight: .semibold))
                 Text(model.indexing ? model.indexingSummary
-                     : model.liveUpdating ? "Updating the files that changed…"
+                     : model.liveUpdating ? (model.liveUpdateDetail ?? "Updating the files that changed…")
                      : "Documents, images, and audio. Stored on this Mac.")
                     .font(.system(size: 12)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -210,8 +213,8 @@ struct DocuFindView: View {
     }
 
     @ViewBuilder private var libraryActions: some View {
-        if model.indexing {
-            if let fraction = model.indexingFraction {
+        if model.indexing || model.liveUpdating {
+            if model.indexing, let fraction = model.indexingFraction {
                 ProgressView(value: fraction).frame(width: 140)
                     .accessibilityLabel("Indexing progress")
             } else {

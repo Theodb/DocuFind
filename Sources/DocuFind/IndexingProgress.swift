@@ -57,6 +57,10 @@ struct IndexingProgress {
             parts.append("\(duration) elapsed")
             return parts.joined(separator: " · ")
         }
+        if completedFiles == 0 && unchangedFiles == 0 && failedFiles == 0 {
+            if scannedFiles > 0 { return "Counting files… \(scannedFiles.formatted()) found · \(duration) elapsed" }
+            return "Counting files… · \(duration) elapsed"
+        }
         var parts = ["\(completedFiles.formatted()) saved this run"]
         if unchangedFiles > 0 { parts.append("\(unchangedFiles.formatted()) unchanged") }
         if failedFiles > 0 { parts.append("\(failedFiles.formatted()) couldn’t be read") }
