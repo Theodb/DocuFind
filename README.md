@@ -6,7 +6,7 @@
 <p align="center">Documents, photos and recordings, searched by meaning, right on your Mac.</p>
 
 <p align="center">
-  <a href="https://github.com/Theodb/DocuFind/releases/latest/download/DocuFind-0.2.0.dmg"><img alt="Download for Mac" src="https://img.shields.io/badge/Download_for_Mac-0A84FF?style=for-the-badge&logo=apple&logoColor=white"></a>
+  <a href="https://github.com/Theodb/DocuFind/releases/latest/download/DocuFind-0.2.1.dmg"><img alt="Download for Mac" src="https://img.shields.io/badge/Download_for_Mac-0A84FF?style=for-the-badge&logo=apple&logoColor=white"></a>
 </p>
 <p align="center"><sub>macOS 15 or later · Running on Apple silicon · Free and open source</sub></p>
 <p align="center">
@@ -54,7 +54,7 @@ DocuFind runs the entire BidirLM-Omni model (text, photos and recordings) direct
 
 You need an Apple silicon Mac with macOS 15 or later.
 
-1. [Download DocuFind](https://github.com/Theodb/DocuFind/releases/latest/download/DocuFind-0.2.0.dmg), open the disk image and drag **DocuFind** into **Applications**. Older versions and release notes are on the [Releases](https://github.com/Theodb/DocuFind/releases) page.
+1. [Download DocuFind](https://github.com/Theodb/DocuFind/releases/latest/download/DocuFind-0.2.1.dmg), open the disk image and drag **DocuFind** into **Applications**. Older versions and release notes are on the [Releases](https://github.com/Theodb/DocuFind/releases) page.
 2. Follow the welcome guide: `uv` installs the slim runtime in seconds and downloads the MLX model once (~2.6 GB, zero compilation). Pick your folders, hit **Start Indexing**.
 
 ## Using it
