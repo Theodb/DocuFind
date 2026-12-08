@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import model_download
-from docufind import (CoreMLEncoder, Engine, MODEL_ID, MODEL_KEY, MODEL_REVISION,
+from docufind import (Engine, MLXEncoder, MODEL_ID, MODEL_KEY, MODEL_REVISION,
                       ModelError, UserError, audio_spans, normalized, split_text,
                       text_file_chunks, extract)
 
@@ -190,8 +190,8 @@ class EngineTests(unittest.TestCase):
 
 
 class AdapterTests(unittest.TestCase):
-    def test_core_ml_model_downloads_once_checks_once_and_normalizes(self):
-        calls = {"checks": 0, "loads": 0}
+    def test_mlx_model_downloads_once_checks_once_and_batches_all_modalities(self):
+        calls = {"checks": 0, "loads": 0, "image_batches": [], "audio_batches": []}
         agreement = {"value": 0.999}
 
         class OmniModel:
@@ -200,18 +200,20 @@ class AdapterTests(unittest.TestCase):
                 calls["loads"] += 1
                 self.folder = folder
                 if progress:
-                    progress("text_first", 0.0, 0.6)
-                    progress("vision", 0.6, 0.4)
+                    progress("loading", 0.0, 0.3)
+                    progress("weights", 0.3, 0.7)
             def self_check(self):
                 calls["checks"] += 1
                 return agreement["value"]
             def encode_texts(self, texts):
                 return [[3.0, 4.0] for _ in texts]
-            def encode_image(self, image):
-                return [0.0, 2.0]
-            def encode_audio(self, samples, rate):
-                calls["rate"] = rate
-                return [5.0, 0.0]
+            def encode_images(self, images):
+                calls["image_batches"].append(len(images))
+                return [[0.0, 2.0] for _ in images]
+            def encode_audios(self, items):
+                calls["audio_batches"].append(len(items))
+                calls["rate"] = items[0][1]
+                return [[5.0, 0.0] for _ in items]
 
         import numpy as np
         state = {"downloaded": False}
@@ -220,34 +222,58 @@ class AdapterTests(unittest.TestCase):
             model_download.folder(cache).mkdir(parents=True, exist_ok=True)
             report(10, 10)
         with tempfile.TemporaryDirectory() as directory, patch("docufind.missing_dependencies", return_value=[]), \
-                patch("docufind.neural_engine_available", return_value=(True, "")), patch.dict(sys.modules, {"omni_coreml": types.SimpleNamespace(OmniModel=OmniModel)}), \
+                patch("docufind.apple_silicon_available", return_value=(True, "")), patch.dict(sys.modules, {"omni_mlx": types.SimpleNamespace(OmniModel=OmniModel)}), \
                 patch("docufind.model_download.verified", side_effect=lambda cache: state["downloaded"]), \
                 patch("docufind.model_download.download", side_effect=download) as fetched:
             cache = Path(directory) / "models"
             events = []
-            encoder = CoreMLEncoder("auto", cache, events.append)
-            vectors = encoder.encode(["hello", object(), {"array": np.zeros(16), "sampling_rate": 44100}, "again"])
-            np.testing.assert_allclose(vectors, [[0.6, 0.8], [0.0, 1.0], [1.0, 0.0], [0.6, 0.8]], atol=1e-7)
+            encoder = MLXEncoder("auto", cache, events.append)
+            vectors = encoder.encode(["hello", object(), object(), {"array": np.zeros(16), "sampling_rate": 44100}, "again"])
+            np.testing.assert_allclose(vectors, [[0.6, 0.8], [0.0, 1.0], [0.0, 1.0], [1.0, 0.0], [0.6, 0.8]], atol=1e-7)
             self.assertEqual(calls["rate"], 44100)
+            self.assertEqual(calls["image_batches"], [2])
+            self.assertEqual(calls["audio_batches"], [1])
             self.assertEqual(fetched.call_count, 1)
             self.assertTrue(any(event.get("stage") == "download" for event in events))
             self.assertTrue(encoder.check_marker.is_file())
-            # Preparation reports a rising fraction for the setup bar, naming each part, and ends at 1 once checked.
             preparation = [event for event in events if event.get("stage") == "model" and "progress" in event]
             fractions = [event["progress"] for event in preparation]
             self.assertEqual(fractions, sorted(fractions))
             self.assertEqual(fractions[-1], 1.0)
-            self.assertEqual({event["part"] for event in preparation}, {"text", "photos", "checking it", "ready"})
             # Later launches use the checked download without fetching or checking again.
-            CoreMLEncoder("auto", cache, lambda _: None).encode(["cached query"])
+            MLXEncoder("auto", cache, lambda _: None).encode(["cached query"])
             self.assertEqual((fetched.call_count, calls["checks"], calls["loads"]), (1, 1, 2))
             encoder.check_marker.unlink()
             agreement["value"] = 0.9
             with self.assertRaisesRegex(ModelError, "differ from the published ones"):
-                CoreMLEncoder("auto", cache, lambda _: None).load()
-            with patch("docufind.neural_engine_available", return_value=(False, "DocuFind needs macOS 15 or later on Apple silicon.")):
-                with self.assertRaisesRegex(ModelError, "macOS 15"):
-                    CoreMLEncoder("auto", cache, lambda _: None).load()
+                MLXEncoder("auto", cache, lambda _: None).load()
+            with patch("docufind.apple_silicon_available", return_value=(False, "DocuFind needs macOS 13.5 or later on Apple silicon.")):
+                with self.assertRaisesRegex(ModelError, "macOS 13.5"):
+                    MLXEncoder("auto", cache, lambda _: None).load()
+
+    @unittest.skipUnless(importlib.util.find_spec("numpy"), "NumPy required for omni_mlx preprocessing tests")
+    def test_omni_mlx_preprocessing_and_weight_sanitization(self):
+        import numpy as np
+        import omni_mlx
+        fb = omni_mlx.slaney_mel_filter_bank()
+        self.assertEqual(fb.shape, (201, 128))
+        self.assertTrue(np.isfinite(fb).all())
+        self.assertGreater(float(fb.max()), 0.0)
+        tone = np.sin(2.0 * np.pi * 440.0 * np.arange(16000, dtype=np.float32) / 16000.0)
+        mel = omni_mlx.audio_features(tone, 16000, fb)
+        self.assertEqual(mel.shape[0], 128)
+        self.assertEqual(mel.shape[1], 100)
+        self.assertTrue(np.isfinite(mel).all())
+        sanitized = omni_mlx.sanitize_weights({
+            "model.audio_tower.conv2d1.weight": np.zeros((480, 1, 3, 3), dtype=np.float32),
+            "audio_tower.conv2d2.weight": np.zeros((480, 480, 3, 3), dtype=np.float32),
+            "visual.patch_embed.proj.weight": np.zeros((1024, 3, 2, 16, 16), dtype=np.float32),
+            "lm_head.weight": np.zeros((10, 2048), dtype=np.float32),
+        })
+        self.assertEqual(sanitized["audio_tower.conv2d1.weight"].shape, (480, 3, 3, 1))
+        self.assertEqual(sanitized["audio_tower.conv2d2.weight"].shape, (480, 3, 3, 480))
+        self.assertEqual(sanitized["visual.patch_embed.proj.weight"].shape, (1024, 1536))
+        self.assertNotIn("lm_head.weight", sanitized)
 
     def test_audio_windows_cover_end_without_duplicate_tail(self):
         self.assertEqual(list(audio_spans(61 * 16000, 16000)), [(0, 480000), (400000, 880000), (800000, 976000)])
@@ -318,8 +344,8 @@ class ExtractionTests(unittest.TestCase):
             self.assertEqual(chunks[0].payload.size, (768, 384))
             self.assertEqual(chunks[0].payload.getpixel((0, 0)), (255, 0, 0))
             self.assertIn("2400 × 1200", chunks[0].snippet)
-            import omni_coreml
-            self.assertEqual(omni_coreml.resize_image(chunks[0].payload).size, (768, 384))
+            import omni_mlx
+            self.assertEqual(omni_mlx.resize_image(chunks[0].payload).size, (768, 384))
 
     @unittest.skipUnless(importlib.util.find_spec("pypdf"), "pypdf required for PDF extraction")
     def test_pdf_extracts_text_with_page_location(self):

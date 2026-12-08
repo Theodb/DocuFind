@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from docufind import Cancelled, Chunk, CoreMLEncoder, Engine, MODEL_KEY, ModelError, UserError, normalized
+from docufind import Cancelled, Chunk, Engine, MLXEncoder, MODEL_KEY, ModelError, UserError, normalized
 
 
 class RecordingEncoder:
@@ -83,7 +83,7 @@ class PipelineTests(PipelineFixture):
         self.assertIs(self.engine.encoder, encoder)
         self.assertEqual(calls, [])
         self.assertEqual(self.engine._query_cache, {("synthetic",): (1.0, 0.0)})
-        self.assertEqual(self.engine.status()["device"], "ane")
+        self.assertEqual(self.engine.status()["device"], "mlx")
 
     def test_close_unloads_encoder_once_and_is_idempotent(self):
         encoder = self.engine._encoder(lambda event: None)
@@ -186,25 +186,34 @@ class PipelineTests(PipelineFixture):
         self.assertEqual(set(inspected), {supported, linked})
         self.assertTrue(set(unsupported).isdisjoint(inspected))
 
-    def test_status_reports_the_neural_engine_without_loading_the_model(self):
-        self.engine.encoder_factory = CoreMLEncoder
-        with patch("docufind.missing_dependencies", return_value=[]), patch("docufind.neural_engine_available", return_value=(True, "")), \
-                patch.object(CoreMLEncoder, "load", side_effect=AssertionError("Status must not load the model")) as load:
+    def test_status_reports_mlx_without_loading_the_model(self):
+        self.engine.encoder_factory = MLXEncoder
+        with patch("docufind.missing_dependencies", return_value=[]), patch("docufind.apple_silicon_available", return_value=(True, "")), \
+                patch.object(MLXEncoder, "load", side_effect=AssertionError("Status must not load the model")) as load:
             status = self.engine.status()
-        self.assertEqual(status["device"], "ane")
+        self.assertEqual(status["device"], "mlx")
         self.assertTrue(status["ready"])
         self.assertFalse(status["modelReady"])
         self.assertFalse(status["modelDownloaded"])
         self.assertIsNone(self.engine.encoder)
         load.assert_not_called()
 
-    def test_status_explains_a_mac_without_the_neural_engine_path(self):
-        self.engine.encoder_factory = CoreMLEncoder
+    def test_status_explains_a_mac_without_apple_silicon(self):
+        self.engine.encoder_factory = MLXEncoder
         with patch("docufind.missing_dependencies", return_value=[]), \
-                patch("docufind.neural_engine_available", return_value=(False, "DocuFind needs macOS 15 or later on Apple silicon.")):
+                patch("docufind.apple_silicon_available", return_value=(False, "DocuFind needs macOS 13.5 or later on Apple silicon.")):
             status = self.engine.status()
         self.assertFalse(status["ready"])
-        self.assertIn("macOS 15", status["error"])
+        self.assertIn("macOS 13.5", status["error"])
+
+    def test_items_recent_sort_orders_by_mtime_desc(self):
+        older = self.write("older.txt", "red older")
+        newer = self.write("newer.txt", "red newer")
+        os.utime(older, (1_700_000_100, 1_700_000_100))
+        os.utime(newer, (1_700_000_900, 1_700_000_900))
+        self.engine.index()
+        recent = self.engine.items(limit=2, sort="recent")["items"]
+        self.assertEqual([item["title"] for item in recent], ["newer.txt", "older.txt"])
 
     def test_short_documents_batch_across_files_in_order(self):
         for number in range(8):
@@ -635,6 +644,25 @@ class QueryCacheTests(PipelineFixture):
             self.engine.db.executemany("INSERT INTO chunks VALUES (?,?,?,?,?,?,?)", [(name, name, 0, "red", "Content", 3, vector) for name in reversed(names)])
         result = self.engine.search(text="red", limit=10)
         self.assertEqual([item["path"] for item in result["items"]], names[:10])
+
+    def test_refine_preempts_when_new_search_arrives(self):
+        long_text = " ".join(f"alpha{i} beta{i} gamma{i}" for i in range(120)) + " red target phrase here"
+        p1 = self.write("long1.txt", long_text)
+        p2 = self.write("long2.txt", long_text + " extra")
+        self.engine.index()
+        result = self.engine.search(text="red", limit=5)
+        targets = [it for it in result["items"] if it["path"] in {str(p1), str(p2)}]
+        self.assertEqual(len(targets), 2)
+        calls_before = len(self.engine.encoder.calls)
+        def interrupt(_batch):
+            self.engine.bump_search_generation()
+        self.engine.encoder.on_encode = interrupt
+        try:
+            refined = self.engine.refine("red", targets)
+        finally:
+            self.engine.encoder.on_encode = None
+        self.assertEqual(refined["items"], [])
+        self.assertLess(len(self.engine.encoder.calls) - calls_before, 4)
 
 
 if __name__ == "__main__":

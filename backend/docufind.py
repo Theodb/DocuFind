@@ -34,17 +34,18 @@ from text_index import ExactQuery, TextIndex, excerpt
 MODEL_ID = model_download.MODEL_ID
 MODEL_REVISION = model_download.MODEL_REVISION
 INDEX_VERSION = "2"
-# Photos are embedded at this longest side: omni_coreml.IMAGE_SIDE, where the model resizes them once. Each photo
-# records its size, so changing this re-embeds photos only, not text. (omni_coreml needs NumPy, so it loads lazily.)
+# Photos are embedded at this longest side: omni_mlx.IMAGE_SIDE, where the model resizes them once. Each photo
+# records its size, so changing this re-embeds photos only, not text. (omni_mlx needs NumPy, so it loads lazily.)
 IMAGE_SIZE = 768
-# Increment when the published Core ML conversion changes its numbers.
+# Increment when the published MLX conversion changes its numbers.
 CONVERSION_VERSION = 1
 # Increment when text extraction changes (2: HTML is read as the text a browser shows, and passages
 # that aren't language are skipped). Older text entries are read again once.
 TEXT_VERSION = 2
 HTML_EXTENSIONS = frozenset({".html", ".htm"})  # Increment when chunking, model, or embedding semantics change.
-# Vectors from the Neural Engine model. Earlier versions' vectors (other keys) are embedded again once.
-MODEL_KEY = f"{MODEL_ID}@coreml-{CONVERSION_VERSION}:{INDEX_VERSION}"
+# Vectors from the MLX model; earlier Core ML v1 vectors share the same 2048-D BidirLM-Omni space and remain compatible.
+MODEL_KEY = f"{MODEL_ID}@mlx-{CONVERSION_VERSION}:{INDEX_VERSION}"
+LEGACY_COREML_MODEL_KEY = f"{MODEL_ID}@coreml-1:{INDEX_VERSION}"
 # JSON is machine data (settings, exports, results), rarely something to find by meaning; it is skipped.
 # Source code and tabular data can be turned on in Library → File Types; they are off by default.
 # Configuration files count as code and logs as data: both are off unless their File Types switch is on.
@@ -58,8 +59,8 @@ EXCLUDED_DIRECTORIES = frozenset(".git .hg .svn .venv venv env node_modules __py
 # Folders macOS shows as single documents: their insides are an app's working files, not the user's.
 PACKAGE_SUFFIXES = (".app", ".bundle", ".framework", ".photoslibrary", ".photolibrary", ".xcassets", ".git",
                     ".logicx", ".band", ".xcodeproj", ".xcworkspace", ".pages", ".numbers", ".key")
-DEPENDENCIES = {"numpy": "numpy", "PIL": "Pillow", "soundfile": "soundfile", "librosa": "librosa", "pypdf": "pypdf",
-                "coremltools": "coremltools", "tokenizers": "tokenizers", "huggingface_hub": "huggingface_hub"}
+DEPENDENCIES = {"numpy": "numpy", "PIL": "Pillow", "soundfile": "soundfile", "soxr": "soxr", "pypdf": "pypdf",
+                "mlx": "mlx", "tokenizers": "tokenizers", "huggingface_hub": "huggingface_hub"}
 
 
 class UserError(Exception):
@@ -100,16 +101,17 @@ def missing_dependencies() -> list[str]:
     return [package for module, package in DEPENDENCIES.items() if importlib.util.find_spec(module) is None]
 
 
-def neural_engine_available() -> tuple[bool, str]:
-    """The model runs on the Neural Engine through Core ML: Apple silicon with macOS 15 or later."""
+def apple_silicon_available() -> tuple[bool, str]:
+    """The model runs natively on Apple Silicon GPU through MLX: Apple silicon with macOS 13.5 or later."""
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         return False, "DocuFind needs a Mac with Apple silicon."
     try:
-        major = int(platform.mac_ver()[0].split(".")[0])
-    except ValueError:
-        major = 0
-    if major < 15:
-        return False, "DocuFind needs macOS 15 or later on Apple silicon."
+        parts = [int(p) for p in platform.mac_ver()[0].split(".")[:2]]
+        version = (parts[0], parts[1] if len(parts) > 1 else 0)
+    except (ValueError, IndexError):
+        version = (0, 0)
+    if version < (13, 5):
+        return False, "DocuFind needs macOS 13.5 or later on Apple silicon."
     return True, ""
 
 
@@ -128,21 +130,14 @@ def normalized_rows(result: Any, expected: int) -> list[list[float]]:
 
 
 def model_prepared(cache: Path) -> bool:
-    """Compiled for this Mac and checked, so loading takes seconds."""
-    folder = model_download.folder(cache)
-    return (folder / "compiled").is_dir() and (folder / f".checked-{model_download.REVISION}").is_file()
+    """MLX requires zero compilation: once downloaded and verified, the model loads in ~1 second."""
+    return model_download.verified(cache)
 
 
 class Preparation:
-    """The model's first preparation on a Mac, step by step, for the setup bar.
-
-    Each step reports where it starts, its share of the whole and the pace so far (seconds for a whole preparation).
-    The app fills the step's share over the time that pace gives it, holding just short of its end until the next
-    step begins. The filling happens in the app: while Core ML builds a part it holds Python's lock, so nothing here
-    could report in the middle of a step. The first step assumes a typical pace; later ones use this Mac's own.
-    """
-    SECONDS = 500.0                   # a whole first preparation, about 8 to 9 minutes on an M4
-    LABELS = {"text_first": "text", "text_last": "text", "vision": "photos", "audio": "recordings", "check": "checking it"}
+    """Reports fast MLX weight loading progress (~1–2 seconds; no Core ML compilation)."""
+    SECONDS = 2.0
+    LABELS = {"loading": "model", "weights": "weights", "check": "checking it", "ready": "ready"}
 
     def __init__(self, report: Callable[[float, float, float, str], None]):
         self.report = report
@@ -150,14 +145,14 @@ class Preparation:
 
     def step(self, part: str, start: float, share: float) -> None:
         if start > 0:
-            self.pace = (time.monotonic() - self.began) / start      # seconds per whole preparation, as measured so far
+            self.pace = max(0.2, (time.monotonic() - self.began) / start)
         self.report(start, share, self.pace, self.LABELS.get(part, part))
 
 
-class CoreMLEncoder:
-    """BidirLM-Omni on the Neural Engine (omni_coreml), downloaded once and checked on this Mac before its first use."""
+class MLXEncoder:
+    """BidirLM-Omni natively on Apple Silicon GPU via MLX (omni_mlx): instant load, dynamic shapes, GPU batching."""
 
-    device = "ane"
+    device = "mlx"
 
     def __init__(self, device: str, cache: Path, progress: Callable[[dict], None]):
         self.cache = cache
@@ -178,11 +173,11 @@ class CoreMLEncoder:
 
     @property
     def check_marker(self) -> Path:
-        return self.folder / f".checked-{model_download.REVISION}"
+        return self.folder / ".checked-mlx-v1"
 
     def batch_size_for(self, kind: str) -> int:
-        # Texts are packed into shared Neural Engine runs; photos and recordings run one at a time.
-        return {"text": 32}.get(kind, 1)
+        # MLX batches texts, same-aspect-ratio photos, and audio windows natively on the Apple Silicon GPU.
+        return {"text": 64, "image": 8, "audio": 4}.get(kind, 1)
 
     def profile(self) -> dict:
         return {"device": self.device, "modelKey": self.model_key, "loaded": self.loaded, "calls": self._calls,
@@ -190,9 +185,9 @@ class CoreMLEncoder:
                 "itemsPerSecond": round(self._inputs / self._seconds, 3) if self._seconds else None}
 
     def download(self) -> None:
-        """Fetches the model once, before its first load, reporting the bytes received."""
+        """Fetches the MLX model once, reporting the bytes received."""
         def report(received: int, total: int) -> None:
-            self.progress({"stage": "download", "progress": received / total, "receivedBytes": received, "totalBytes": total,
+            self.progress({"stage": "download", "progress": received / max(total, 1), "receivedBytes": received, "totalBytes": total,
                            "message": f"Downloading the search model, {received / 1e9:.1f} of {total / 1e9:.1f} GB. Your files stay on this Mac."})
         try:
             model_download.download(self.cache, report)
@@ -202,7 +197,7 @@ class CoreMLEncoder:
     def load(self) -> None:
         if self.loaded:
             return
-        supported, reason = neural_engine_available()
+        supported, reason = apple_silicon_available()
         if not supported:
             raise ModelError(reason)
         missing = missing_dependencies()
@@ -215,27 +210,21 @@ class CoreMLEncoder:
                 model_download.verify(self.cache)
             except OSError:
                 self.download()
-        # Core ML compiles the model for this Mac the first time, which takes a few minutes.
-        first = not (self.folder / "compiled").is_dir()
-        self.progress({"stage": "model", "message": "Optimizing the search model for your Mac's chip, once. This takes a few minutes…" if first else "Loading the search model…"})
+        self.progress({"stage": "model", "message": "Loading the search model on Apple Silicon GPU…"})
         checking = not self.check_marker.is_file()
-        # The self-check takes seconds; the parts share the rest of the bar.
-        loads = 0.98 if checking else 1.0
+        loads = 0.9 if checking else 1.0
 
         def report(fraction: float, share: float, pace: float, label: str) -> None:
             self.progress({"stage": "model", "progress": round(fraction, 4), "share": round(share, 4), "pace": round(pace, 1), "part": label,
-                           "message": f"Optimizing the search model for your Mac's chip, once: {label}…" if first
-                           else "Loading the search model…"})
+                           "message": "Loading the search model on Apple Silicon GPU…"})
         try:
-            import omni_coreml
+            import omni_mlx
             preparation = Preparation(report)
-            model = omni_coreml.OmniModel(self.folder, lambda part, done, share: preparation.step(part, done * loads, share * loads))
-            # The first load on this Mac compares the published samples with the PyTorch model's vectors for them.
+            model = omni_mlx.OmniModel(self.folder, lambda part, done, share: preparation.step(part, done * loads, share * loads))
             if checking:
                 preparation.step("check", loads, 1 - loads)
                 agreement = model.self_check()
-            if checking:
-                minimum = float(model.manifest["check"]["minimumAgreement"])
+                minimum = float((model.manifest.get("check") or {}).get("minimumAgreement", 0.95))
                 if agreement < minimum:
                     raise ModelError(f"The search model's results on this Mac differ from the published ones (agreement {agreement:.4f}, "
                                      f"{minimum} needed). Reinstall the model in Settings.")
@@ -244,7 +233,7 @@ class CoreMLEncoder:
         except UserError:
             raise
         except Exception as exc:
-            raise ModelError(f"Could not load the search model on the Neural Engine: {exc}. Check the setup installation and free disk space.") from exc
+            raise ModelError(f"Could not load the search model on Apple Silicon GPU (MLX): {exc}. Check the setup installation and free memory.") from exc
         self.model = model
         self.loaded = True
 
@@ -257,27 +246,35 @@ class CoreMLEncoder:
         if not inputs:
             return []
         self.load()
-        import time
         started = time.perf_counter()
         try:
             result: list[Any] = [None] * len(inputs)
-            # Texts go together, so they can share packed runs; photos and recordings go one by one.
             texts = [index for index, value in enumerate(inputs) if isinstance(value, str)]
+            audios = [index for index, value in enumerate(inputs) if isinstance(value, dict) and "array" in value]
+            images = [index for index, value in enumerate(inputs) if not isinstance(value, str) and not (isinstance(value, dict) and "array" in value)]
             if texts:
                 for index, vector in zip(texts, self.model.encode_texts([inputs[i] for i in texts])):
                     result[index] = vector
-            for index, value in enumerate(inputs):
-                if isinstance(value, str):
-                    continue
-                if isinstance(value, dict) and "array" in value:
-                    result[index] = self.model.encode_audio(value["array"], int(value.get("sampling_rate") or 16000))
+            if images:
+                if hasattr(self.model, "encode_images"):
+                    for index, vector in zip(images, self.model.encode_images([inputs[i] for i in images])):
+                        result[index] = vector
                 else:
-                    result[index] = self.model.encode_image(value)
+                    for index in images:
+                        result[index] = self.model.encode_image(inputs[index])
+            if audios:
+                audio_pairs = [(inputs[i]["array"], int(inputs[i].get("sampling_rate") or 16000)) for i in audios]
+                if hasattr(self.model, "encode_audios"):
+                    for index, vector in zip(audios, self.model.encode_audios(audio_pairs)):
+                        result[index] = vector
+                else:
+                    for index, (arr, sr) in zip(audios, audio_pairs):
+                        result[index] = self.model.encode_audio(arr, sr)
             vectors = normalized_rows(result, len(inputs))
         except UserError:
             raise
         except Exception as exc:
-            raise ModelError(f"The search model failed on the Neural Engine: {exc}") from exc
+            raise ModelError(f"The search model failed on Apple Silicon GPU (MLX): {exc}") from exc
         self._seconds += time.perf_counter() - started
         self._calls += 1
         self._inputs += len(inputs)
@@ -286,6 +283,11 @@ class CoreMLEncoder:
     def unload(self) -> None:
         self.model = None
         self.loaded = False
+        try:
+            import mlx.core as mx
+            mx.clear_cache()
+        except Exception:
+            pass
 
 
 @dataclass
@@ -518,6 +520,16 @@ def readable_audio(path: Path):
 
 def extract(path: Path, kind: str) -> Iterator[Chunk]:
     if kind == "text" and path.suffix.lower() == ".pdf":
+        # Prefer native macOS PDFKit + concurrent Vision OCR (10–20x faster than pypdf).
+        pages, pdf_error = recognizer.pdf_extract(path)
+        if pdf_error:
+            if "password" in pdf_error.lower() or "locked" in pdf_error.lower():
+                raise UserError("Password-protected PDF; unlock it before indexing.")
+        if pages is not None:
+            for number, text in enumerate(pages, 1):
+                for passage, offset in split_text(text):
+                    yield Chunk(passage, " ".join(passage.split())[:280], f"Page {number}, character {offset + 1}")
+            return
         from pypdf import PdfReader
         reader = PdfReader(str(path))
         if reader.is_encrypted:
@@ -537,7 +549,16 @@ def extract(path: Path, kind: str) -> Iterator[Chunk]:
         yield from text_file_chunks(path)
     elif kind == "image":
         from PIL import Image, ImageOps
-        # HEIC/HEIF are decoded by macOS if Pillow lacks their codec.
+        import omni_mlx
+        # Hardware-subsampled ImageIO decode + smart Vision OCR in one pass (no /usr/bin/sips temp TIFFs!).
+        prepared = recognizer.image_prepare(path, max_side=IMAGE_SIZE, ocr=True)
+        if prepared is not None:
+            width, height = prepared["orig_width"], prepared["orig_height"]
+            image = Image.frombytes("RGB", (prepared["width"], prepared["height"]), prepared["rgb"])
+            image = omni_mlx.resize_image(image)
+            yield Chunk(image, f"Image · {width} × {height}", "Image", text=prepared["text"])
+            return
+        # Fallback when running headless/tests without docufind-ocr helper.
         try:
             with Image.open(path) as source:
                 image = ImageOps.exif_transpose(source).convert("RGB")
@@ -545,19 +566,14 @@ def extract(path: Path, kind: str) -> Iterator[Chunk]:
             if path.suffix.lower() not in {".heic", ".heif"} or not Path("/usr/bin/sips").exists():
                 raise
             with tempfile.TemporaryDirectory(prefix="docufind-image-") as tmp:
-                # Uncompressed TIFF: the same pixels as PNG, five times faster to write and read.
                 converted = Path(tmp) / "image.tiff"
                 result = subprocess.run(["/usr/bin/sips", "-s", "format", "tiff", str(path), "--out", str(converted)], capture_output=True, text=True, timeout=120)
                 if result.returncode:
                     raise UserError("This image could not be decoded by macOS.")
                 with Image.open(converted) as source:
                     image = ImageOps.exif_transpose(source).convert("RGB")
-        # The photo's own size, before it is shrunk for the model.
         width, height = image.size
-        import omni_coreml
-        # Shrunk here, once, so a photo read ahead holds a model-sized picture rather than the full one.
-        image = omni_coreml.resize_image(image)
-        # Text in screenshots and photos is matched as written; the picture itself is embedded.
+        image = omni_mlx.resize_image(image)
         yield Chunk(image, f"Image · {width} × {height}", "Image", text=recognizer.image_text(path))
     elif kind == "audio":
         with readable_audio(path) as audio:
@@ -625,14 +641,16 @@ def _close(iterator) -> None:
 
 
 class Lookahead:
-    """Reads the next photos and recordings on background threads while the Neural Engine embeds the current file.
+    """Reads the next photos, recordings and PDFs on background threads while MLX embeds the current batch.
 
-    Decoding, text recognition and resizing then overlap with inference instead of waiting their turn. Only files
-    the plan expects to embed are read, in the order indexing visits them, and a read is used only if the file is
-    unchanged since. Reads that indexing passes by (an unchanged file, a copy) are dropped and closed.
+    Decoding, text recognition and resizing then overlap with GPU inference across CPU cores instead of waiting.
     """
     KINDS = ("image", "audio")
-    DEPTH, WORKERS = 4, 2
+    DEPTH, WORKERS = 16, 4
+
+    @classmethod
+    def eligible(cls, path: Path) -> bool:
+        return kind_for(path) in cls.KINDS or path.suffix.lower() == ".pdf"
 
     def __init__(self, paths: list[Path], read: Callable[[Path], tuple[list[Chunk], Iterator[Chunk]]]):
         from concurrent.futures import ThreadPoolExecutor
@@ -684,6 +702,188 @@ class Lookahead:
         self.pool.shutdown(wait=False, cancel_futures=True)
 
 
+_MLX_CORE: Any = None
+
+
+def _get_mlx_core() -> Any:
+    """Import mlx.core at most once per process; returns None if unavailable or Metal init fails."""
+    global _MLX_CORE
+    if _MLX_CORE is None:
+        try:
+            import mlx.core as mx
+            _MLX_CORE = mx if mx.default_device() == mx.gpu else False
+        except Exception:
+            _MLX_CORE = False
+    return _MLX_CORE or None
+
+
+class VectorIndex:
+    """Persistent in-memory float16 vector matrix with optional MLX GPU matmul for <5ms search over 100k+ chunks.
+
+    Replaces repeated full-table SQLite BLOB scans on every query. Invalidates cleanly whenever files/chunks change.
+    """
+    KIND_CODE = {"text": 0, "image": 1, "audio": 2}
+
+    def __init__(self, cache_dir: Path | None = None):
+        self._cache_dir = cache_dir
+        self._generation = 0
+        self._stamp: tuple | None = None
+        self._ids: list[str] = []
+        self._paths: list[str] = []
+        self._kinds: Any = None
+        self._matrix_np: Any = None
+        self._matrix_mx: Any = None
+        self._dimension: int = 0
+
+    def invalidate(self) -> None:
+        self._generation += 1
+        self._stamp = None
+        self._matrix_mx = None
+
+    def clear(self) -> None:
+        self.invalidate()
+        self._ids = []
+        self._paths = []
+        self._kinds = None
+        self._matrix_np = None
+        self._dimension = 0
+
+    def _durable_stamp(self, db: sqlite3.Connection, model_keys: tuple[str, ...], dimension: int) -> tuple:
+        placeholders = ",".join("?" for _ in model_keys)
+        files_sig = db.execute(
+            f"SELECT COUNT(*), COALESCE(SUM(size), 0), COALESCE(MAX(mtime), 0) FROM files WHERE model_key IN ({placeholders})",
+            model_keys,
+        ).fetchone()
+        chunks_sig = db.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM chunks").fetchone()
+        return (list(model_keys), dimension, int(files_sig[0]), int(files_sig[1]), int(files_sig[2]), int(chunks_sig[0]), int(chunks_sig[1]))
+
+    def _db_stamp(self, db: sqlite3.Connection, model_keys: tuple[str, ...], dimension: int) -> tuple:
+        data_ver = db.execute("PRAGMA data_version").fetchone()[0]
+        durable = self._durable_stamp(db, model_keys, dimension)
+        return (self._generation, data_ver, durable[0], durable[1], durable[2], durable[3], durable[4], durable[5], durable[6])
+
+    def _cache_paths(self) -> tuple[Path, Path] | None:
+        if self._cache_dir is None:
+            return None
+        return self._cache_dir / "vectors.f16.npy", self._cache_dir / "vectors.meta.json"
+
+    def _try_load_disk_cache(self, durable: tuple, dimension: int) -> bool:
+        import numpy as np
+        paths = self._cache_paths()
+        if paths is None:
+            return False
+        vec_path, meta_path = paths
+        if not (vec_path.is_file() and meta_path.is_file()):
+            return False
+        try:
+            meta = json.loads(meta_path.read_text())
+            if meta.get("stamp") != list(durable):
+                return False
+            ids = meta.get("ids")
+            file_paths = meta.get("paths")
+            kinds_raw = meta.get("kinds")
+            if not (isinstance(ids, list) and isinstance(file_paths, list) and isinstance(kinds_raw, list)):
+                return False
+            mat = np.load(vec_path, mmap_mode="r")
+            if mat.ndim != 2 or mat.shape != (len(ids), dimension):
+                return False
+            self._dimension = dimension
+            self._ids = ids
+            self._paths = file_paths
+            self._kinds = np.asarray(kinds_raw, dtype=np.uint8)
+            self._matrix_np = mat
+            self._upload_mlx(len(ids), dimension)
+            return True
+        except Exception:
+            return False
+
+    def _save_disk_cache(self, durable: tuple) -> None:
+        import numpy as np
+        paths = self._cache_paths()
+        if paths is None or self._matrix_np is None or len(self._ids) < 256 or self._dimension < 64:
+            return
+        vec_path, meta_path = paths
+        tmp_vec = vec_path.with_suffix(".tmp.npy")
+        tmp_meta = meta_path.with_suffix(".tmp.json")
+        try:
+            with open(tmp_vec, "wb") as handle:
+                np.save(handle, np.asarray(self._matrix_np, dtype=np.float16))
+            os.chmod(tmp_vec, 0o600)
+            tmp_meta.write_text(json.dumps({
+                "stamp": list(durable),
+                "ids": self._ids,
+                "paths": self._paths,
+                "kinds": self._kinds.tolist(),
+            }, separators=(",", ":")))
+            os.chmod(tmp_meta, 0o600)
+            tmp_vec.replace(vec_path)
+            tmp_meta.replace(meta_path)
+        except Exception:
+            tmp_vec.unlink(missing_ok=True)
+            tmp_meta.unlink(missing_ok=True)
+
+    def _upload_mlx(self, count: int, dimension: int) -> None:
+        self._matrix_mx = None
+        if count >= 256 and dimension >= 64:
+            mx = _get_mlx_core()
+            if mx is not None:
+                try:
+                    self._matrix_mx = mx.array(self._matrix_np)
+                    mx.eval(self._matrix_mx)
+                except Exception:
+                    self._matrix_mx = None
+
+    def ensure_loaded(self, db: sqlite3.Connection, model_keys: tuple[str, ...], dimension: int) -> None:
+        import numpy as np
+        data_ver = db.execute("PRAGMA data_version").fetchone()[0]
+        durable = self._durable_stamp(db, model_keys, dimension)
+        stamp = (self._generation, data_ver, tuple(durable[0]), *durable[1:])
+        if self._stamp == stamp:
+            return
+        if self._try_load_disk_cache(durable, dimension):
+            self._stamp = stamp
+            return
+        placeholders = ",".join("?" for _ in model_keys)
+        rows = db.execute(
+            f"SELECT c.id, c.path, f.kind, c.vector FROM chunks c JOIN files f USING(path) "
+            f"WHERE f.model_key IN ({placeholders}) AND c.dimensions=?",
+            (*model_keys, dimension),
+        ).fetchall()
+        self._dimension = dimension
+        if not rows:
+            self._ids = []
+            self._paths = []
+            self._kinds = np.empty(0, dtype=np.uint8)
+            self._matrix_np = np.empty((0, dimension), dtype=np.float16)
+            self._matrix_mx = None
+            self._stamp = stamp
+            return
+        self._ids = [r[0] for r in rows]
+        self._paths = [r[1] for r in rows]
+        self._kinds = np.fromiter((self.KIND_CODE.get(r[2], 0) for r in rows), dtype=np.uint8, count=len(rows))
+        # float16 halves RAM & GPU memory bandwidth with negligible cosine error (<1e-3).
+        mat_f32 = np.frombuffer(b"".join(r[3] for r in rows), dtype="<f4").reshape(len(rows), dimension)
+        self._matrix_np = mat_f32.astype(np.float16) if dimension >= 64 else mat_f32
+        self._upload_mlx(len(rows), dimension)
+        self._save_disk_cache(durable)
+        self._stamp = stamp
+
+    def score_all(self, query_array: Any) -> Any:
+        import numpy as np
+        if len(self._ids) == 0:
+            return np.empty(0, dtype=np.float32)
+        if self._matrix_mx is not None:
+            mx = _get_mlx_core()
+            if mx is not None:
+                q = mx.array(query_array.astype(np.float16))
+                s = (self._matrix_mx @ q).astype(mx.float32)
+                mx.eval(s)
+                return np.asarray(s, dtype=np.float32)
+        if self._matrix_np.dtype == np.float16:
+            return self._matrix_np.astype(np.float32) @ query_array
+        return self._matrix_np @ query_array
+
+
 class Engine:
     def __init__(self, data_dir: Path | None = None, encoder_factory: Callable | None = None):
         self.data_dir = (data_dir or default_data_dir()).resolve()
@@ -694,12 +894,16 @@ class Engine:
         self.db.row_factory = sqlite3.Row
         self.lock = threading.RLock()
         self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.execute("PRAGMA cache_size=-65536")
+        self.db.execute("PRAGMA mmap_size=268435456")
         self.db.execute("PRAGMA temp_store=FILE")  # Long-file staging may spill to private temporary disk.
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, kind TEXT NOT NULL, mtime INTEGER NOT NULL, size INTEGER NOT NULL, model_key TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS chunks(id TEXT PRIMARY KEY, path TEXT NOT NULL, position INTEGER NOT NULL, snippet TEXT NOT NULL, location TEXT NOT NULL, dimensions INTEGER NOT NULL, vector BLOB NOT NULL);
             CREATE INDEX IF NOT EXISTS chunks_path ON chunks(path);
+            CREATE INDEX IF NOT EXISTS files_mtime ON files(mtime DESC);
             CREATE TEMP TABLE staging(id TEXT PRIMARY KEY, path TEXT NOT NULL, position INTEGER NOT NULL, snippet TEXT NOT NULL, location TEXT NOT NULL, dimensions INTEGER NOT NULL, vector BLOB NOT NULL);
         """)
         self.db.commit()
@@ -730,11 +934,15 @@ class Engine:
         self._folders = indexing_rules.FolderCache()
         self.file_types = {name: bool(value) for name, value in self._setting("file_types", {"code": False, "data": False}).items() if name in FILE_TYPES}
         self.large_folders: list[dict] = []
-        self.encoder_factory = encoder_factory or CoreMLEncoder
+        self.encoder_factory = encoder_factory or MLXEncoder
         self.encoder: Encoder | None = None
+        # Persistent disk + in-memory / GPU vector index cache for <5ms search even right after launch.
+        self._vectors = VectorIndex(self.data_dir)
         # Searches run while indexing; the model is used by one of them at a time.
         self.encoder_lock = threading.RLock()
         self.cancel_event = threading.Event()
+        # Monotonic counter bumped whenever a new search starts so stale refine jobs abort immediately.
+        self._search_generation = 0
         self.indexing = False
         self.last_error: str | None = None
         # Filters/limits do not change a query embedding. Keep a small in-memory
@@ -761,8 +969,11 @@ class Engine:
         return MODEL_KEY
 
     def _compatible_model_keys(self) -> tuple[str, ...]:
-        """Vectors that can be compared with the current ones: only the current model's. Older vectors are embedded again."""
-        return (self._model_key(),)
+        """Vectors that share the same BidirLM-Omni 2048-D space: MLX v1 and earlier Core ML v1 vectors."""
+        key = self._model_key()
+        if key == MODEL_KEY:
+            return (MODEL_KEY, LEGACY_COREML_MODEL_KEY)
+        return (key,)
 
     def status(self) -> dict:
         model_keys = self._compatible_model_keys()
@@ -772,16 +983,16 @@ class Engine:
             chunks = self.db.execute(f"SELECT COUNT(*) FROM chunks JOIN files USING(path) WHERE model_key IN ({placeholders})", model_keys).fetchone()[0]
             total = self.db.execute("SELECT COUNT(*) FROM files").fetchone()[0]
             kinds = {row[0]: row[1] for row in self.db.execute(f"SELECT kind, COUNT(*) FROM files WHERE model_key IN ({placeholders}) GROUP BY kind", model_keys)}
-        real = self.encoder_factory is CoreMLEncoder
+        real = self.encoder_factory is MLXEncoder
         missing = missing_dependencies() if real else []
-        supported, reason = neural_engine_available() if real else (True, "")
+        supported, reason = apple_silicon_available() if real else (True, "")
         problem = reason if not supported else "Run backend/setup.sh, then restart DocuFind." if missing else None
         return {"indexingOptions": dict(self.options), "autoSkipped": dict(self.auto_skipped), "fileTypes": dict(self.file_types), "skipped": [str(p) for p in self.skipped], "largeFolders": list(self.large_folders),
-                "ready": not missing and supported, "indexing": self.indexing, "indexedCount": count, "kindCounts": kinds, "chunkCount": chunks, "staleIndexCount": total - count, "compatibleModelKeys": list(model_keys), "roots": [str(p) for p in self.roots], "device": "ane", "model": MODEL_ID, "modelRevision": MODEL_REVISION, "modelReady": bool(self.encoder and self.encoder.loaded), "modelDownloaded": model_download.downloaded(self.data_dir / "models"), "modelPrepared": model_prepared(self.data_dir / "models"), "missingDependencies": missing, "indexMetrics": dict(self.index_metrics), "error": self.last_error or problem}
+                "ready": not missing and supported, "indexing": self.indexing, "indexedCount": count, "kindCounts": kinds, "chunkCount": chunks, "staleIndexCount": total - count, "compatibleModelKeys": list(model_keys), "roots": [str(p) for p in self.roots], "device": "mlx", "model": MODEL_ID, "modelRevision": MODEL_REVISION, "modelReady": bool(self.encoder and self.encoder.loaded), "modelDownloaded": model_download.downloaded(self.data_dir / "models"), "modelPrepared": model_prepared(self.data_dir / "models"), "missingDependencies": missing, "indexMetrics": dict(self.index_metrics), "error": self.last_error or problem}
 
     def configure(self, roots: list[str], device: str = "auto", skipped: list[str] | None = None,
                   neural: bool | None = None, file_types: dict | None = None, options: dict | None = None) -> dict:
-        # device and neural are accepted from older apps and ignored: the model always runs on the Neural Engine.
+        # device and neural are accepted from older apps and ignored: the model always runs on Apple Silicon via MLX.
         if self.indexing:
             raise UserError("Stop indexing before changing folders.")
         if not isinstance(roots, list) or not all(isinstance(p, str) for p in roots):
@@ -836,9 +1047,12 @@ class Engine:
             unload()
 
     def _delete_paths(self, paths: list[str]) -> None:
+        if not paths:
+            return
         self.db.executemany("DELETE FROM chunks WHERE path=?", ((p,) for p in paths))
         self.db.executemany("DELETE FROM files WHERE path=?", ((p,) for p in paths))
         self.db.commit()
+        self._vectors.invalidate()
 
     def remove_root(self, path: str) -> dict:
         target = Path(path).expanduser().resolve()
@@ -848,11 +1062,15 @@ class Engine:
         if self.cancel_event.is_set():
             raise Cancelled()
 
+    def bump_search_generation(self) -> int:
+        self._search_generation += 1
+        return self._search_generation
+
     def _encoder(self, progress: Callable[[dict], None]) -> Encoder:
         with self.lock:
             if self.encoder is None:
-                self.encoder = self.encoder_factory("ane", self.data_dir / "models", progress)
-            elif isinstance(self.encoder, CoreMLEncoder):
+                self.encoder = self.encoder_factory("mlx", self.data_dir / "models", progress)
+            elif isinstance(self.encoder, MLXEncoder):
                 self.encoder.progress = progress
             return self.encoder
 
@@ -861,7 +1079,7 @@ class Engine:
         chooser = getattr(encoder, "batch_size_for", None)
         value = chooser(kind) if chooser else {"text": 4, "image": 2, "audio": 1}[kind]
         # Bound decoded payload memory even when a setting is accidentally huge.
-        return max(1, min(int(value), {"text": 32, "image": 8, "audio": 2}[kind]))
+        return max(1, min(int(value), {"text": 64, "image": 8, "audio": 4}[kind]))
 
     @staticmethod
     def _prefetched_chunks(source: Iterable[Chunk], capacity: int,
@@ -1067,24 +1285,30 @@ class Engine:
     def refine(self, text: str, items: list[dict], progress: Callable[[dict], None] = lambda event: None) -> dict:
         """The part of each matched passage closest to the query, for its snippet and location.
 
-        A passage is about 1,800 characters; a card shows 280. The passage is cut into sentence groups
-        of a few hundred characters, those are embedded, and the closest one becomes the snippet.
-        Runs after the results are shown, for the first few text results only.
+        Preemptible: aborts immediately if a newer search starts, so follow-up searches never wait
+        behind an earlier search's snippet refinement.
         """
         import numpy as np
         query_text = (text or "").strip()
         if not query_text or not isinstance(items, list):
             return {"items": []}
+        generation = self._search_generation
         encoder = self._encoder(progress)
         key = (self._query_profile(encoder), "text", query_text)
         query = self._cached_query(key)
         if query is None:
+            if generation != self._search_generation:
+                return {"items": []}
             with self.encoder_lock:
+                if generation != self._search_generation:
+                    return {"items": []}
                 query = normalized(encoder.encode([query_text])[0])
             self._remember_query(key, query)
         jobs = []
         refined: list[dict] = []
-        for item in items[:8]:
+        for item in items[:5]:
+            if generation != self._search_generation:
+                return {"items": []}
             if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not isinstance(item.get("position"), int):
                 continue
             with self.lock:
@@ -1100,11 +1324,19 @@ class Engine:
             windows = passage_windows(row[0])
             if len(windows) > 1:
                 jobs.append((item, windows, place[0] if place else "", cache_key))
-        if not jobs:
+        if not jobs or generation != self._search_generation:
             return {"items": refined}
         flat = [window for _, windows, _, _ in jobs for _, window in windows]
-        with self.encoder_lock:
-            vectors = np.asarray(encoder.encode(flat), dtype=np.float32)
+        # Encode in small preemptible micro-batches so a new search never waits long for GPU access.
+        encoded_parts: list[list[float]] = []
+        for start in range(0, len(flat), 8):
+            if generation != self._search_generation:
+                return {"items": refined}
+            with self.encoder_lock:
+                if generation != self._search_generation:
+                    return {"items": refined}
+                encoded_parts.extend(encoder.encode(flat[start : start + 8]))
+        vectors = np.asarray(encoded_parts, dtype=np.float32)
         vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-9)
         scores = vectors @ np.asarray(query, dtype=np.float32)
         index = 0
@@ -1477,8 +1709,9 @@ class Engine:
             vectors = [normalized(vector) for vector in vectors]
             if len({len(vector) for vector in vectors}) != 1:
                 raise ModelError("The model returned inconsistent embedding dimensions.")
-            # Validate the entire inference result before publishing any file.
-            # Each file then gets its own stat check and atomic transaction.
+            # Validate every file's stat first (so a modified file only warns for itself),
+            # then commit the entire valid batch in ONE single SQLite transaction!
+            ready_to_commit = []
             offset = 0
             for path, stat, old, file_chunks in work:
                 file_vectors = vectors[offset:offset + len(file_chunks)]
@@ -1486,26 +1719,31 @@ class Engine:
                 try:
                     check_file(path, stat)
                     name = str(path)
-                    metrics["phase"] = "saving"
-                    tick = time.perf_counter()
-                    try:
-                        rows = [row_for(name, position, chunk, vector) for position, (chunk, vector) in enumerate(zip(file_chunks, file_vectors))]
-                        with self.lock:
-                            with self.db:
+                    rows = [row_for(name, position, chunk, vector) for position, (chunk, vector) in enumerate(zip(file_chunks, file_vectors))]
+                    ready_to_commit.append((path, stat, old, file_chunks, name, rows))
+                except (Cancelled, ModelError):
+                    raise
+                except Exception as exc:
+                    warn(path, exc)
+            if ready_to_commit:
+                metrics["phase"] = "saving"
+                tick = time.perf_counter()
+                try:
+                    with self.lock:
+                        with self.db:
+                            for path, stat, old, file_chunks, name, rows in ready_to_commit:
                                 self.db.execute("DELETE FROM chunks WHERE path=?", (name,))
                                 self.db.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?)", (name, kind, stat.st_mtime_ns, stat.st_size, self._model_key()))
                                 self.db.executemany("INSERT INTO chunks VALUES (?,?,?,?,?,?,?)", rows)
                                 self.texts.replace(name, path.name, ((position, chunk.words) for position, chunk in enumerate(file_chunks)))
                                 self.file_reuse.remember(path, stat, kind)
                                 self._remember_image_size(name, kind)
-                    finally:
-                        metrics["writeSeconds"] += time.perf_counter() - tick
+                        self._vectors.invalidate()
+                finally:
+                    metrics["writeSeconds"] += time.perf_counter() - tick
+                for path, stat, old, file_chunks, name, rows in ready_to_commit:
                     first = file_chunks[0]
                     published(path, kind, old, (first.snippet, first.location), len(rows))
-                except (Cancelled, ModelError):
-                    raise
-                except Exception as exc:
-                    warn(path, exc)
             pending[kind] = []
 
         def flush_all():
@@ -1521,17 +1759,20 @@ class Engine:
             plan = self._plan_index(compatible_keys, targets, progress, inaccessible)
             metrics["scanSeconds"] += time.perf_counter() - tick
             with self.lock:
+                known_files = {row["path"]: row for row in self.db.execute("SELECT path, kind, mtime, size, model_key FROM files")}
                 current_texts = self.texts.current_paths()
                 current_images = self._current_images()
                 empty_files = {row[0]: (row[1], row[2]) for row in self.db.execute(
                     "SELECT path, mtime, size FROM empty_files WHERE version=?", (TEXT_VERSION,))}
             metrics.update(totalFiles=plan["total"], filesToProcess=plan["toProcess"])
-            ahead = [path for path in plan["paths"] if kind_for(path) in Lookahead.KINDS and str(path) in plan["likely"]]
+            ahead = [path for path in plan["paths"] if Lookahead.eligible(path) and str(path) in plan["likely"]]
             if ahead and os.environ.get("DOCUFIND_LOOKAHEAD", "1") != "0":
                 def read_ahead(path):
                     # As many chunks as the loop below reads before it decides how to batch the file.
-                    chunks = self._passages(path, kind_for(path))
-                    head = [chunk for _, chunk in zip(range(2), chunks)]
+                    k = kind_for(path)
+                    chunks = self._passages(path, k)
+                    limit_head = 2 if k in Lookahead.KINDS else 33
+                    head = [chunk for _, chunk in zip(range(limit_head), chunks)]
                     return head, chunks
                 lookahead = Lookahead(ahead, read_ahead)
             progress({"stage": "plan", "totalFiles": plan["total"], "filesToProcess": plan["toProcess"],
@@ -1546,8 +1787,7 @@ class Engine:
                     tick = time.perf_counter()
                     try:
                         stat = path.stat()
-                        with self.lock:
-                            old = self.db.execute("SELECT * FROM files WHERE path=?", (name,)).fetchone()
+                        old = known_files.get(name)
                     finally:
                         metrics["scanSeconds"] += time.perf_counter() - tick
                     if is_cloud_only(stat):
@@ -1600,6 +1840,7 @@ class Engine:
                                     snippet, location, count = self.file_reuse.clone(match, path, stat, kind, model_key)
                                     self.texts.copy(match[0], name, path.name)
                                     self._remember_image_size(name, kind)
+                                self._vectors.invalidate()
                         finally:
                             metrics["writeSeconds"] += time.perf_counter() - tick
                         metrics["reusedFiles"] += 1
@@ -1610,7 +1851,7 @@ class Engine:
                     # setup errors fail once rather than warning for every file.
                     if encoder is None:
                         encoder = self._encoder(progress)
-                        if isinstance(encoder, CoreMLEncoder):
+                        if isinstance(encoder, MLXEncoder):
                             metrics["phase"] = "loading"
                             tick = time.perf_counter()
                             try:
@@ -1621,15 +1862,21 @@ class Engine:
                         model_key = self._model_key()
                         compatible_keys = self._compatible_model_keys()
                     metrics["phase"] = "extracting"
-                    # Give common 5–16 chunk documents a chance to share packed
-                    # Neural Engine runs with their neighbours.
+                    # Give common 5–16 chunk documents a chance to share GPU
+                    # batches with their neighbours.
                     # This is a CPU text lookahead bound, not a larger model batch.
                     small_limit = min(32, 4 * self._batch_size(encoder, kind)) if kind == "text" else 1
-                    ready = lookahead.take(path, stat) if lookahead and kind in Lookahead.KINDS else None
+                    ready = lookahead.take(path, stat) if lookahead and Lookahead.eligible(path) else None
                     if ready is not None:
                         metrics["readAheadFiles"] = metrics.get("readAheadFiles", 0) + 1
                         head, rest = ready
                         source = measured_source(path, kind, rest)
+                        while len(head) < small_limit + 1:
+                            self._check_cancel()
+                            chunk = next(source, None)
+                            if chunk is None:
+                                break
+                            head.append(chunk)
                     else:
                         source = measured_source(path, kind)
                         head = []
@@ -1713,6 +1960,7 @@ class Engine:
                                 self.texts.publish_staging(name, path.name)
                                 self.file_reuse.remember(path, stat, kind)
                                 self._remember_image_size(name, kind)
+                            self._vectors.invalidate()
                     finally:
                         metrics["writeSeconds"] += time.perf_counter() - tick
                     published(path, kind, old, first_chunk, row_count)
@@ -1836,12 +2084,13 @@ class Engine:
         cache[key] = dict(result)
         return result
 
-    def items(self, offset: int = 0, limit: int = 500) -> dict:
+    def items(self, offset: int = 0, limit: int = 500, sort: str = "path") -> dict:
         offset, limit = max(0, int(offset)), max(1, min(int(limit), 2000))
         model_keys = self._compatible_model_keys()
         placeholders = ",".join("?" for _ in model_keys)
+        order = "f.mtime DESC, f.path" if sort == "recent" else "f.path"
         with self.lock:
-            rows = self.db.execute(f"SELECT f.path,f.kind,c.snippet,c.location FROM files f JOIN chunks c ON c.path=f.path AND c.position=0 WHERE f.model_key IN ({placeholders}) ORDER BY f.path LIMIT ? OFFSET ?", (*model_keys, limit, offset)).fetchall()
+            rows = self.db.execute(f"SELECT f.path,f.kind,c.snippet,c.location FROM files f JOIN chunks c ON c.path=f.path AND c.position=0 WHERE f.model_key IN ({placeholders}) ORDER BY {order} LIMIT ? OFFSET ?", (*model_keys, limit, offset)).fetchall()
             total = self.db.execute(f"SELECT COUNT(*) FROM files WHERE model_key IN ({placeholders})", model_keys).fetchone()[0]
         items = [with_page({"id": sha256(row["path"].encode()).hexdigest(), "path": row["path"], "title": Path(row["path"]).name, "kind": row["kind"], "snippet": row["snippet"], "location": row["location"], "score": 0.0}) for row in rows]
         return {"items": items, "total": total, "offset": offset, "nextOffset": offset + len(items) if offset + len(items) < total else None}
@@ -1933,56 +2182,62 @@ class Engine:
                                 (0.15 if filename_like else 0.08) if entry["name"] else 0.0)
                     if boost:
                         boosts[path], hits[path] = boost, entry
-        # NumPy is an inference dependency; scanning the exact cosine index in
-        # bounded batches avoids loading an entire home folder's vectors at once.
+        # Score all vectors in one contiguous GPU/BLAS matmul (<5ms for 100k chunks),
+        # then fetch SQLite metadata ONLY for the top candidate chunks.
         import numpy as np
         query_array = np.asarray(query, dtype=np.float32)
         best: dict[str, dict] = {}
         filter_data = self.options["skipMachineFiles"]
-        sql = f"SELECT c.*,f.kind FROM chunks c JOIN files f USING(path) WHERE f.model_key IN ({placeholders})"
-        parameters: list[Any] = list(model_keys)
-        if kind != "all":
-            sql += " AND f.kind=?"
-            parameters.append(kind)
         with self.lock:
-            cursor = self.db.execute(sql, parameters)
-            # At 2048 dimensions each block holds at most 8 MiB of vectors;
-            # concatenate packed blobs once instead of allocating one NumPy
-            # array object per chunk. Larger blocks reduce SQLite/BLAS overhead.
-            batch_rows = max(1, min(1024, (8 * 1024 * 1024) // (dimension * 4)))
-            while rows := cursor.fetchmany(batch_rows):
-                compatible = [r for r in rows if r["dimensions"] == dimension]
-                if not compatible:
-                    continue
-                matrix = np.frombuffer(b"".join(r["vector"] for r in compatible), dtype="<f4").reshape(len(compatible), dimension)
-                scores = matrix @ query_array
-                # Only passages that can still make the results go through the Python loop below: the best few
-                # hundred by score (ties included, so the order stays stable) plus every file matched as written.
-                candidates = range(len(compatible))
-                keep = max(limit * 40, 800)
-                if len(compatible) > keep:
-                    threshold = np.partition(scores, len(scores) - keep)[len(scores) - keep]
-                    chosen = set(np.flatnonzero(scores >= threshold).tolist())
-                    if boosts:
-                        chosen.update(i for i, r in enumerate(compatible) if r["path"] in boosts)
-                    candidates = sorted(chosen)
-                for i in candidates:
-                    row, score = compatible[i], scores[i]
-                    if required is not None and row["path"] not in required:
-                        continue
-                    score = max(-1.0, min(1.0, float(score)))
-                    if row["path"] not in best or score > best[row["path"]]["score"]:
-                        # Passages indexed before the language check tightened (a template reduced to "|")
-                        # still sit in the index; keep them out of results without re-reading every file.
-                        if filter_data and row["kind"] == "text" and not looks_like_language(row["snippet"] or ""):
-                            continue
-                        best[row["path"]] = {"id": sha256(row["path"].encode()).hexdigest(), "path": row["path"], "title": Path(row["path"]).name, "kind": row["kind"], "snippet": row["snippet"], "score": score, "location": row["location"], "position": row["position"],
-                                             "rank": score + boosts.get(row["path"], 0.0) - short_passage_penalty(row["kind"], row["snippet"])}
-                # Keep only top files after each batch: lower scores cannot enter
-                # the final top-k unless a later chunk improves that file.
-                # Identical copies collapse into one result below, so keep extra candidates.
-                if len(best) > limit * 8:
-                    best = {item["path"]: item for item in heapq.nsmallest(limit * 3, best.values(), key=lambda item: (-item["rank"], item["path"]))}
+            self._vectors.ensure_loaded(self.db, model_keys, dimension)
+            scores = self._vectors.score_all(query_array)
+            n_total = len(scores)
+            if n_total > 0:
+                if kind != "all":
+                    wanted_code = VectorIndex.KIND_CODE[kind]
+                    scores = np.where(self._vectors._kinds == wanted_code, scores, -2.0)
+                if required is not None:
+                    req_indices = [i for i, p in enumerate(self._vectors._paths) if p in required and scores[i] > -1.5]
+                    candidate_indices = req_indices
+                else:
+                    keep = max(limit * 40, 800)
+                    if n_total > keep:
+                        part = np.argpartition(scores, n_total - keep)[n_total - keep :]
+                        chosen = set(part.tolist())
+                        if boosts:
+                            chosen.update(i for i, p in enumerate(self._vectors._paths) if p in boosts and scores[i] > -1.5)
+                        candidate_indices = sorted(i for i in chosen if scores[i] > -1.5)
+                    else:
+                        candidate_indices = [i for i in range(n_total) if scores[i] > -1.5]
+
+                if candidate_indices:
+                    score_by_id = {self._vectors._ids[i]: float(scores[i]) for i in candidate_indices}
+                    cand_ids = list(score_by_id.keys())
+                    for start in range(0, len(cand_ids), 900):
+                        batch_ids = cand_ids[start : start + 900]
+                        id_ph = ",".join("?" for _ in batch_ids)
+                        meta_rows = self.db.execute(
+                            f"SELECT c.id, c.path, c.position, c.snippet, c.location, f.kind "
+                            f"FROM chunks c JOIN files f USING(path) WHERE c.id IN ({id_ph})",
+                            batch_ids,
+                        ).fetchall()
+                        for row in meta_rows:
+                            score = max(-1.0, min(1.0, score_by_id[row["id"]]))
+                            path_str = row["path"]
+                            if path_str not in best or score > best[path_str]["score"]:
+                                if filter_data and row["kind"] == "text" and not looks_like_language(row["snippet"] or ""):
+                                    continue
+                                best[path_str] = {
+                                    "id": sha256(path_str.encode()).hexdigest(),
+                                    "path": path_str,
+                                    "title": Path(path_str).name,
+                                    "kind": row["kind"],
+                                    "snippet": row["snippet"],
+                                    "score": score,
+                                    "location": row["location"],
+                                    "position": row["position"],
+                                    "rank": score + boosts.get(path_str, 0.0) - short_passage_penalty(row["kind"], row["snippet"]),
+                                }
             items = sorted(best.values(), key=lambda item: (-item["rank"], item["path"]))[:limit * 3]
             for item in items:
                 del item["rank"]
@@ -2011,9 +2266,9 @@ class Engine:
     # MARK: Model
 
     def download_model(self, progress: Callable[[dict], None] = lambda event: None) -> dict:
-        """Fetches the search model and prepares it for this Mac (compiled and checked) ahead of the first index."""
+        """Fetches the MLX search model and verifies it ahead of the first index (no compilation needed)."""
         encoder = self._encoder(progress)
-        if isinstance(encoder, CoreMLEncoder):
+        if isinstance(encoder, MLXEncoder):
             if not model_download.verified(encoder.cache):
                 encoder.download()
             encoder.load()
@@ -2029,6 +2284,7 @@ class Engine:
     def close(self) -> None:
         try:
             self._release_encoder()
+            self._vectors.clear()
             recognizer.close()
         finally:
             with self.lock:

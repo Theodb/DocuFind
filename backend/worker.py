@@ -34,10 +34,10 @@ def main() -> int:
     engine = Engine(args.data_dir)
     print("Local worker ready.", file=sys.stderr, flush=True)
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="docufind")
-    # While files are indexed, searches use their own thread so they keep working.
-    # Otherwise everything shares one queue: two threads importing the model's
-    # libraries at the same moment can deadlock.
+    # Searches run on their own thread so they never queue behind indexing or background refine jobs.
     searcher = ThreadPoolExecutor(max_workers=1, thread_name_prefix="docufind-search")
+    # Snippet refinement runs on a dedicated low-priority thread and aborts immediately when a newer search arrives.
+    refiner = ThreadPoolExecutor(max_workers=1, thread_name_prefix="docufind-refine")
 
     def execute(request: dict):
         identifier, action = request.get("id"), request.get("action")
@@ -62,7 +62,7 @@ def main() -> int:
             elif action == "audio_preview":
                 result = engine.audio_preview(request["path"], request.get("start", 0), request.get("end", 30), request.get("bins", 160), bool(request.get("clip", False)))
             elif action == "items":
-                result = engine.items(request.get("offset", 0), request.get("limit", 500))
+                result = engine.items(request.get("offset", 0), request.get("limit", 500), request.get("sort", "path"))
             elif action == "remove_root":
                 result = engine.remove_root(request["path"])
             else:
@@ -97,15 +97,25 @@ def main() -> int:
                         engine.reserve_index()
                     elif engine.indexing and action in {"configure", "remove_root"}:
                         raise UserError("Indexing is running. Stop it first or wait for completion.")
-                    concurrent = action in {"search", "refine", "items", "audio_preview"} and engine.indexing
-                    pool = searcher if concurrent else executor
+                    if action == "search":
+                        # Immediately preempt any in-flight or queued snippet refinement from an earlier search.
+                        engine.bump_search_generation()
+                        pool = searcher
+                    elif action == "refine":
+                        pool = refiner
+                    elif action in {"items", "audio_preview"} and engine.indexing:
+                        pool = searcher
+                    else:
+                        pool = executor
                     pool.submit(execute, request)
             except Exception as exc:
                 emit(identifier, "error", {"message": str(exc)})
     finally:
         engine.cancel_event.set()
+        engine.bump_search_generation()
         executor.shutdown(wait=True, cancel_futures=False)
         searcher.shutdown(wait=True, cancel_futures=False)
+        refiner.shutdown(wait=True, cancel_futures=True)
         engine.close()
     return 0
 

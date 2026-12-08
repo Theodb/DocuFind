@@ -15,6 +15,7 @@ venv/
 
 # Local data and release output (kept outside the repository by default)
 DocuFindLocal/
+BidirLM-Omni-*/
 dist/
 *.dmg
 *.dmg.sha256

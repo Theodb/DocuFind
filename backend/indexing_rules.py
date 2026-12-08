@@ -15,6 +15,12 @@ from pathlib import Path
 DEFAULT_OPTIONS = {"skipMachineFiles": True, "limitLongFiles": True, "importantFirst": True}
 LONG_FILE_PASSAGES = 200  # About 360,000 characters of plain text.
 
+# Auto-generated lockfiles, minified bundles and machine-written tool manifests.
+GENERATED_FILE_NAMES = frozenset({
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "cargo.lock", "poetry.lock",
+    "uv.lock", "podfile.lock", "composer.lock", "gemfile.lock", "go.sum",
+})
+GENERATED_FILE_SUFFIXES = (".min.js", ".min.css", ".bundle.js", ".chunk.js", ".js.map", ".css.map")
 # Tokenizer vocabularies and merge tables: text files, but word pieces rather than language.
 MACHINE_FILE_NAMES = frozenset({"merges.txt", "vocab.txt", "vocab.bpe.txt", "bpe_codes.txt", "spm.vocab.txt",
                                 "sentencepiece.bpe.txt", "added_tokens.txt", "special_tokens_map.txt"})
@@ -67,9 +73,12 @@ class FolderCache:
 
 
 def machine_made(path: Path, root: Path, folders: FolderCache) -> str | None:
-    """Why an existing file counts as machine-made, or None."""
-    if machine_file(path.name):
+    """Why an existing file counts as auto-generated, or None."""
+    lower = path.name.lower()
+    if machine_file(lower):
         return "tokenizer files"
+    if lower in GENERATED_FILE_NAMES or lower.endswith(GENERATED_FILE_SUFFIXES):
+        return "generated files"
     relative = path.relative_to(root).parts[:-1]
     if any(part.lower() in FIXTURE_FOLDERS for part in relative):
         return "test fixtures"
